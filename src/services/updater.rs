@@ -81,26 +81,27 @@ pub fn current_release_notes_hash() -> String {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[SECTION] A Brand-New Look & Two Ways to Watch",
-    "[NEW] Sprout & Savage Modes: Pick your favorite vibe every time Solus opens. Sprout Mode gives you a clean, airy poster gallery with simple menus for relaxed watching, while Savage Mode unlocks the full command deck with every pro control right in front of you. How to use: Choose Sprout or Savage on launch, or switch anytime in Settings ('s').",
-    "[NEW] Clean Pure-Ink Design & Redesigned Anime Pages: Heavy colored boxes are gone across the entire app, replaced by crisp glowing frames, bold colored text, and clean transparent popups. Every anime page now has its own dedicated look for Sprout (big cinema poster + tidy episode grid) and Savage (pro split view), plus a pop-up story box so nothing feels cramped. How to use: Open any anime and press 'i' anytime to read the full story.",
-    "[IMPROVED] Instant Cover Art & Custom Home Layout: Posters now load automatically across your entire screen the moment they appear—no more waiting until you highlight a show. You can also choose your favorite poster size and how many rows show up on Home. How to use: Open Settings ('s') -> Appearance to adjust Poster Size and Home Rows.",
-    "[SECTION] Smarter Discovery & Effortless Controls",
-    "[NEW] Upgraded Live Anime Search: Explore trending and seasonal anime before you even start typing. Filter by TV/Movie/OVA, Airing Status, Season, Sort order, or Genre tags, and flip between a visual Poster Grid or a Split Preview. How to use: Press '/' anywhere, click any filter pill, or press 'Tab' to switch views.",
-    "[NEW] Click-Everything Mouse Support & Interactive Shortcut Guide: Click tabs, dropdown menus, calendar days, posters, and quick-action buttons anywhere—or keep flying with your keyboard. The crowded bottom bar is gone, replaced by a sleek 'Help [?]' button in the top-right corner that opens a scrollable Shortcut Guide. How to use: Click 'Help [?]' or press '?' anytime, and use your scroll wheel in popups.",
-    "[SECTION] Reliable Subtitles & Faster Offline Downloads",
-    "[NEW] Verified, Always-In-Sync Subtitles: Solus now checks every subtitle language before showing it to you—confirming it works, matches the real language, and lines up cleanly with the episode's voices. No broken tracks, no wrong-episode mix-ups, and no guesswork. How to use: Open any episode and pick any listed language knowing it is ready to watch right away.",
-    "[IMPROVED] Proper Arabic & Global Language Display: Right-to-left languages like Arabic now display properly connected and in the right reading direction across menus, subtitles, and downloads. How to use: Works automatically everywhere.",
-    "[NEW] Fast, Clean 2-Step Offline Downloader: Save episodes for offline watching at full speed with a simple 2-step popup—pick your episodes, quality, MP4 or MKV, Sub or Dub audio, and how you want English subtitles saved (instant built-in track, burned into the video, separate file, or off). Watch both Download and Processing live on two separate progress bars, while your movie folder stays spotless with just your finished episode. How to use: Press 'Shift+D' on any anime page to start downloading.",
-    "[SECTION] Faster, Lighter & Smoother Everywhere",
-    "[IMPROVED] Way Faster Startup & Lighter Memory: Solus opens quicker, scrolls smoother, uses a fraction of the memory, and keeps artwork razor-sharp across macOS, Linux, and Windows terminals. How to use: Enjoy it automatically from the moment you launch!",
-    "[FIXED] Everyday Polish & Bug Fixes: Fixed right-clicking empty space accidentally closing Solus, tightened every Settings dropdown menu so options fit neatly, smoothed audio after skipping forward or back, and made fullscreen playback transition cleanly without stray windows. How to use: Press 'u' anytime to revisit What's New & Community Shoutouts!",
+    "[SECTION] Watch Right Inside Your Terminal",
+    "[NEW] Built-In Terminal Video & Split-Screen: Watch anime right inside your terminal without leaving Solus! Keep your Watchlist and Trending shelves open on one side while your episode plays smoothly on the other, drag the center divider (or press '[' / ']') to make the video as large as you like, or right-click the video for quick size presets and layouts. How to use: Open Settings ('s') -> Video Display Mode, or right-click the video box anytime.",
+    "[NEW] Five Ways to Watch: Pick whatever fits your screen and mood—a classic separate player window, an in-terminal video box, a seamless GPU split overlay that locks cleanly onto your split pane, a retro pixel box, or a half-block box that works in almost any terminal. How to use: Choose your favorite under Settings ('s') -> Video Display Mode.",
+    "[SECTION] Upgraded Download Manager & Offline Library",
+    "[NEW] All-In-One Offline Library: Browse every episode you have saved across all your anime in one clean place, see how much space each episode uses, hit Enter to watch offline instantly, or press 'x' to remove files you are done with. How to use: Press 'Shift+D' from anywhere (even on Home) and press 'Tab' to switch to Offline Library.",
+    "[NEW] Live Download Queue & Speed Controls: See every upcoming episode waiting in your download queue, clear the queue with 'c', or cancel an active download cleanly with 'x'. You can also set a download speed limit so background downloads never slow down your Wi-Fi. How to use: Open Settings ('s') -> Download Speed Limit or Download Parallel Streams.",
+    "[SECTION] Cleaner Popups, Retro Covers & Faster Start",
+    "[NEW] Better Popup & Window Sizing: Popups like Settings, Calendar, and Downloads now fit your screen neatly without wasted space on large or Retina screens—and clicking outside any popup closes it cleanly. How to use: Open Settings ('s') -> Popup & Studio Size to pick Fitted, Balanced, or Classic.",
+    "[NEW] Cover & Thumbnail Art Styles: Give your anime posters a fresh vibe with Full HD, Retro Crisp, Retro Lo-Fi, or Classic Halfblock styles. How to use: Open Settings ('s') -> Cover & Thumbnail Style.",
+    "[IMPROVED] Much Faster Episode Source Loading: Sources now appear the moment the fastest working mirror responds instead of waiting a full minute for slower servers or subtitles to finish checking, while extra mirrors and subtitles quietly fill in behind the scenes. How to use: Works automatically every time you open an episode!",
+    "[SECTION] Key Fixes & Smoother Playback",
+    "[FIXED] Accurate Video Colors on Apple Silicon Linux: Fixed an issue where hardware-accelerated playback could show pink and green shifted colors on Apple Silicon Linux laptops—video now plays smoothly with true, vibrant colors right out of the box.",
+    "[FIXED] Natural Split-Screen Video Proportions & Resizing: Fixed stretched sides and extra black bars inside the Terminal Split video box, reflowed Solus cleanly into the other half of the screen, and unlocked dragging the divider or pressing '[' / ']' to widen the video pane.",
+    "[FIXED] Seamless GPU Split Overlay: The GPU Split Overlay now locks cleanly over your split pane, follows divider drags in real time without stealing keyboard focus, and automatically steps out of the way whenever you open a popup or menu.",
+    "[FIXED] Reliable Player Info Display ('i' Key): Fixed an issue where pressing 'i' inside the video player only worked once—you can now toggle the player info bar on and off as many times as you like with 'i' (or pin it with 'Shift+I'), with tailored Sprout and Savage layouts and live battery/heat readings.",
 ];
 
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
     ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
     ("@AleReb", "Contributed early improvements to Solus."),
-    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to push Solus to v2.0!"),
+    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.1.0!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -1186,23 +1187,26 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         assert!(check_or_take_post_update_welcome_at(&path, "1.0.8", "2222222").is_none());
 
         // Silent/immediate exit flag (`record_pending_post_update_flag_at`) MUST pop up on next launch
-        record_pending_post_update_flag_at(&path, "v2.0.0").unwrap();
-        let (label2, notes2) = check_or_take_post_update_welcome_at(&path, "2.0.0", "3333333").unwrap();
-        assert_eq!(label2, "v2.0.0");
+        record_pending_post_update_flag_at(&path, "v2.1.0").unwrap();
+        let (label2, notes2) = check_or_take_post_update_welcome_at(&path, "2.1.0", "3333333").unwrap();
+        assert_eq!(label2, "v2.1.0");
         assert!(!notes2.is_empty());
-        assert!(check_or_take_post_update_welcome_at(&path, "2.0.0", "3333333").is_none());
+        assert!(check_or_take_post_update_welcome_at(&path, "2.1.0", "3333333").is_none());
     }
 
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert!(notes.len() >= 10, "v2.0.0 release notes should be rich and thorough");
+        assert!(notes.len() >= 10, "v2.1.0 release notes should be rich and thorough");
         assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
-        assert!(notes.iter().any(|n| n.contains("Sprout & Savage") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Live Anime Search") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Mouse Support") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("2-Step Offline Downloader") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Verified, Always-In-Sync Subtitles") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Built-In Terminal Video") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("All-In-One Offline Library") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Better Popup & Window Sizing") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Cover & Thumbnail Art Styles") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Reliable Player Info Display")));
+        assert!(notes.iter().any(|n| n.contains("Accurate Video Colors")));
+        assert!(notes.iter().any(|n| n.contains("Much Faster Episode Source Loading")));
+        assert!(notes.iter().any(|n| n.contains("Seamless GPU Split Overlay")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");
@@ -1210,6 +1214,8 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
             assert!(!lower.contains("lanczos"), "should stay free of technical jargon: {n}");
             assert!(!lower.contains("semaphore"), "should stay free of technical jargon: {n}");
             assert!(!lower.contains("sighup"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("va-api"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("dmabuf"), "should stay free of technical jargon: {n}");
         }
 
         let combined = simplify_release_notes(

@@ -1290,8 +1290,54 @@ pub async fn get_offline_episodes(
     Ok(map)
 }
 
+/// A single downloaded episode stored in the offline vault across any anime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineLibraryEntry {
+    pub anime_id:      i64,
+    pub anime_title:   String,
+    pub episode:       u32,
+    pub file_path:     String,
+    pub file_size:     i64,
+    pub downloaded_at: i64,
+}
+
+/// Fetch all offline downloaded episodes across the entire vault, joined with cached anime titles.
+pub async fn get_all_offline_episodes(pool: &SqlitePool) -> Result<Vec<OfflineLibraryEntry>> {
+    let rows = sqlx::query_as::<_, (i64, Option<String>, Option<String>, i64, String, i64, i64)>(
+        "SELECT o.anime_id, a.title_english, a.title_romaji, o.episode, o.file_path, o.file_size, o.downloaded_at
+         FROM offline_episodes o
+         LEFT JOIN anime a ON a.id = o.anime_id
+         ORDER BY o.downloaded_at DESC, o.anime_id ASC, o.episode ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (anime_id, t_en, t_ro, ep, file_path, file_size, downloaded_at) in rows {
+        let anime_title = t_en
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| t_ro.filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::path::Path::new(&file_path)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| format!("Anime #{anime_id}"));
+        out.push(OfflineLibraryEntry {
+            anime_id,
+            anime_title,
+            episode: ep as u32,
+            file_path,
+            file_size,
+            downloaded_at,
+        });
+    }
+    Ok(out)
+}
+
 /// Remove an offline episode record.
-#[allow(dead_code)]
 pub async fn delete_offline_episode(
     pool:     &SqlitePool,
     anime_id: i64,

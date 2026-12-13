@@ -368,6 +368,7 @@ pub enum DetailHit {
     ToggleEpisodeView,
     Episode(u32),
     Related(usize),
+    NotesBtn,
     HelpBtn,
     Back,
 }
@@ -441,6 +442,7 @@ pub enum HomeTopHit {
     Shelf(CategoryRow),
     Search,
     Settings,
+    Notes,
     Help,
     Profile,
     Login,
@@ -755,11 +757,221 @@ pub struct ActiveDownloadState {
     pub sub_summary:      String,
 }
 
-/// Clickable target inside 2-Step Download modal
+/// Layout mode for Solus's In-Terminal Video Box & GPU Split-Screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalVideoLayout {
+    #[default]
+    SplitRight,
+    SplitBottom,
+    Floating,
+}
+
+impl TerminalVideoLayout {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SplitRight => Self::SplitBottom,
+            Self::SplitBottom => Self::Floating,
+            Self::Floating => Self::SplitRight,
+        }
+    }
+
+    pub const fn is_split(self) -> bool {
+        matches!(self, Self::SplitRight | Self::SplitBottom)
+    }
+}
+
+/// Clickable hit target inside the In-Terminal Video Box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalVideoHit {
+    BoxBody,
+    DividerDrag,
+    TitleDrag,
+    ResizeCorner,
+    TogglePlay,
+    ScrubBar(Rect),
+    ToggleLayout,
+    Close,
+}
+
+/// Action inside the right-click context menu for Terminal Video Box / GPU Split Overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalVideoMenuAction {
+    TogglePlay,
+    SetLayout(TerminalVideoLayout),
+    SizePreset(u16),
+    Grow,
+    Shrink,
+    Close,
+}
+
+/// Open right-click context menu state anchored to the Terminal Video Box or divider.
+#[derive(Debug, Clone)]
+pub struct TerminalVideoContextMenu {
+    pub x: u16,
+    pub y: u16,
+    pub cursor: usize,
+    pub hitboxes: Vec<(Rect, TerminalVideoMenuAction)>,
+}
+
+/// Runtime state for Solus's In-Terminal Video Box & GPU Split-Screen overlay.
+pub struct TerminalVideoState {
+    pub active: bool,
+    pub layout: TerminalVideoLayout,
+    pub split_pct: u16,
+    pub width_pct: u16,
+    pub anchor_pos: Option<(u16, u16)>,
+    pub custom_size: Option<(u16, u16)>,
+    pub focused: bool,
+    pub paused: bool,
+    pub is_gpu_overlay: bool,
+    pub title: String,
+    pub slot: std::sync::Arc<crate::services::terminal_video::LatestVideoSlot>,
+    pub reader_abort: Option<tokio::task::AbortHandle>,
+    pub last_video_viewport: Option<Rect>,
+    pub last_kitty_seq: u64,
+    pub last_kitty_area: Option<Rect>,
+    pub kitty_hidden: bool,
+    pub box_rect: Option<Rect>,
+    pub divider_rect: Option<Rect>,
+    pub dragging_divider: bool,
+    pub dragging_move: Option<(u16, u16)>,
+    pub dragging_resize: bool,
+    pub context_menu: Option<TerminalVideoContextMenu>,
+    pub player_pid: Option<u32>,
+    pub last_overlay_rect: Option<Rect>,
+    pub last_overlay_visible: Option<bool>,
+    pub last_overlay_sync: Option<std::time::Instant>,
+    pub overlay_sync_abort: Option<tokio::task::AbortHandle>,
+    pub hitboxes: Vec<(Rect, TerminalVideoHit)>,
+}
+
+impl Default for TerminalVideoState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            layout: TerminalVideoLayout::SplitRight,
+            split_pct: 48,
+            width_pct: 48,
+            anchor_pos: None,
+            custom_size: None,
+            focused: false,
+            paused: false,
+            is_gpu_overlay: false,
+            title: String::new(),
+            slot: std::sync::Arc::new(crate::services::terminal_video::LatestVideoSlot::new()),
+            reader_abort: None,
+            last_video_viewport: None,
+            last_kitty_seq: 0,
+            last_kitty_area: None,
+            kitty_hidden: false,
+            box_rect: None,
+            divider_rect: None,
+            dragging_divider: false,
+            dragging_move: None,
+            dragging_resize: false,
+            context_menu: None,
+            player_pid: None,
+            last_overlay_rect: None,
+            last_overlay_visible: None,
+            last_overlay_sync: None,
+            overlay_sync_abort: None,
+            hitboxes: Vec::new(),
+        }
+    }
+}
+
+impl TerminalVideoState {
+    pub fn replace_overlay_sync(&mut self, handle: tokio::task::AbortHandle) {
+        if let Some(prev) = self.overlay_sync_abort.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    pub fn compute_floating_rect(&self, full_area: Rect, font_size: (u16, u16)) -> Option<Rect> {
+        if full_area.width < 24 || full_area.height < 10 {
+            return None;
+        }
+        let (w, h) = if let Some((cw, ch)) = self.custom_size {
+            (
+                cw.clamp(32, full_area.width.saturating_sub(2).max(32)),
+                ch.clamp(10, full_area.height.saturating_sub(2).max(10)),
+            )
+        } else {
+            let pct = self.width_pct.clamp(28, 94) as u32;
+            let fw = font_size.0.max(1) as f64;
+            let fh = font_size.1.max(1) as f64;
+            let w = ((full_area.width as u32 * pct) / 100)
+                .clamp(34, full_area.width.saturating_sub(2).max(34) as u32) as u16;
+            let inner_w_px = w.saturating_sub(2) as f64 * fw;
+            let inner_h_rows = ((inner_w_px * 9.0 / 16.0) / fh).round() as u16;
+            let h = (inner_h_rows + 3).clamp(10, full_area.height.saturating_sub(2).max(10));
+            (w, h)
+        };
+        let (x, y) = if let Some((ax, ay)) = self.anchor_pos {
+            (
+                ax.min(full_area.right().saturating_sub(w)),
+                ay.min(full_area.bottom().saturating_sub(h)),
+            )
+        } else {
+            (
+                full_area.right().saturating_sub(w + 2),
+                full_area.bottom().saturating_sub(h + 2),
+            )
+        };
+        Some(Rect::new(x, y, w, h))
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(h) = self.reader_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.overlay_sync_abort.take() {
+            h.abort();
+        }
+        self.active = false;
+        self.focused = false;
+        self.paused = false;
+        self.is_gpu_overlay = false;
+        self.title.clear();
+        self.slot = std::sync::Arc::new(crate::services::terminal_video::LatestVideoSlot::new());
+        self.last_video_viewport = None;
+        self.last_kitty_seq = 0;
+        self.last_kitty_area = None;
+        self.kitty_hidden = false;
+        self.box_rect = None;
+        self.divider_rect = None;
+        self.dragging_divider = false;
+        self.dragging_move = None;
+        self.dragging_resize = false;
+        self.context_menu = None;
+        self.player_pid = None;
+        self.last_overlay_rect = None;
+        self.last_overlay_visible = None;
+        self.last_overlay_sync = None;
+        self.hitboxes.clear();
+    }
+}
+
+/// Single episode waiting in the visible background download queue.
+#[derive(Debug, Clone)]
+pub struct QueuedDownloadItem {
+    pub anime:         Anime,
+    pub episode:       u32,
+    pub target_height: Option<u32>,
+    pub embed_mode:    SubEmbedMode,
+    pub use_dub:       bool,
+    pub container_ext: String,
+}
+
+/// Clickable target inside 2-Tab Download Manager & Offline Library modal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadHit {
+    Tab(usize),
     Row(usize),
     StartDownload,
+    ClearQueue,
+    CancelActive,
+    LibraryItem(usize),
     Close,
 }
 
@@ -881,6 +1093,9 @@ pub struct AppState {
 
     /// Playback options: whether stream resolutions and subtitles are actively being fetched
     pub is_loading_subs: bool,
+
+    /// Playback options: true while at least one provider is ready and slower mirrors / sub checks continue
+    pub is_probing_more_sources: bool,
 
     /// Playback options: direct master m3u8 URL if resolved
     pub pending_master_url: Option<String>,
@@ -1266,6 +1481,7 @@ pub struct AppState {
     pub pip_corner_idx:              usize,
     pub live_playback:               LivePlaybackTelemetry,
     pub stream_ladder_cache:         HashMap<(i64, u32, bool), crate::api::subtitles::ResolvedStreamLadder>,
+    pub episode_prefetch:            crate::services::prefetch::EpisodePrefetchState,
     /// Live Speech-VAD subtitle sync & active playback context
     pub hls_proxy:                   Option<std::sync::Arc<crate::services::hls_proxy::HlsProxyServer>>,
     pub sub_sync_in_progress:        bool,
@@ -1286,6 +1502,12 @@ pub struct AppState {
     pub ui_mode:                     crate::config::UiMode,
     pub poster_size:                 crate::config::PosterSize,
     pub home_rows:                   crate::config::HomeRows,
+    pub modal_proportion:            crate::config::ModalProportion,
+    pub thumbnail_style:             crate::config::ThumbnailStyle,
+    pub video_display_mode:          crate::config::VideoDisplayMode,
+    pub terminal_video:              TerminalVideoState,
+    /// Active content viewport for Solus screens (shrinks cleanly during Split-Screen video)
+    pub screen_area:                 Option<Rect>,
     pub last_terminal_size:          (u16, u16),
     pub mode_picker_open:            bool,
     pub mode_picker_pending:         bool,
@@ -1311,9 +1533,13 @@ pub struct AppState {
     pub pending_cover_requests:      Vec<CoverRequest>,
     pub failed_covers:               HashMap<i64, std::time::Instant>,
     pub update_modal_tab:            usize,
+    pub update_modal_slide:          usize,
     pub update_modal_scroll:         u16,
     pub update_modal_tab_hitboxes:   [Option<Rect>; 2],
+    pub update_modal_preview_hitboxes: [Option<Rect>; 5],
     pub update_modal_action_hitbox:  Option<Rect>,
+    pub update_preview_raw:          HashMap<String, image::DynamicImage>,
+    pub update_preview_protos:       HashMap<(String, u16, u16), Box<dyn StatefulProtocol>>,
     pub search_view_mode:            SearchViewMode,
     pub search_format_filter:        SearchFormatFilter,
     pub search_status_filter:        SearchStatusFilter,
@@ -1323,6 +1549,7 @@ pub struct AppState {
     pub search_hitboxes:             Vec<(Rect, SearchHit)>,
     pub search_scroll:               usize,
     pub download_modal_step:         DownloadModalStep,
+    pub download_modal_tab:          usize,
     pub download_modal_cursor:       usize,
     pub download_quality_idx:        usize,
     pub download_container:          DownloadContainer,
@@ -1331,6 +1558,10 @@ pub struct AppState {
     pub download_sub_embed_mode:     SubEmbedMode,
     pub download_batch_total:        usize,
     pub download_batch_done:         usize,
+    pub download_queue:              std::collections::VecDeque<QueuedDownloadItem>,
+    pub offline_library:             Vec<crate::db::user::OfflineLibraryEntry>,
+    pub download_library_cursor:     usize,
+    pub download_modal_rect:         Option<Rect>,
     pub download_hitboxes:           Vec<(Rect, DownloadHit)>,
     pub last_click_target:           Option<(String, std::time::Instant)>,
     /// Wayland fullscreen yield tracking (Hyprland address + previous mode)
@@ -1512,6 +1743,7 @@ impl AppState {
             playback_focus_column: 0,
             playback_sub_focused: false,
             is_loading_subs: false,
+            is_probing_more_sources: false,
             pending_master_url: None,
             pending_playback_query: None,
             pending_dub: false,
@@ -1690,6 +1922,7 @@ impl AppState {
             pip_corner_idx: 0,
             live_playback: LivePlaybackTelemetry::default(),
             stream_ladder_cache: HashMap::new(),
+            episode_prefetch: crate::services::prefetch::EpisodePrefetchState::new(),
             hls_proxy: None,
             sub_sync_in_progress: false,
             active_stream_url_for_sync: None,
@@ -1705,6 +1938,11 @@ impl AppState {
             ui_mode: crate::config::UiMode::Sprout,
             poster_size: crate::config::PosterSize::Auto,
             home_rows: crate::config::HomeRows::Auto,
+            modal_proportion: crate::config::ModalProportion::Fitted,
+            thumbnail_style: crate::config::ThumbnailStyle::FullHd,
+            video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
+            terminal_video: TerminalVideoState::default(),
+            screen_area: None,
             last_terminal_size: (160, 48),
             mode_picker_open: false,
             mode_picker_pending: false,
@@ -1730,9 +1968,13 @@ impl AppState {
             pending_cover_requests: Vec::new(),
             failed_covers: HashMap::new(),
             update_modal_tab: 0,
+            update_modal_slide: 0,
             update_modal_scroll: 0,
             update_modal_tab_hitboxes: [None, None],
+            update_modal_preview_hitboxes: [None; 5],
             update_modal_action_hitbox: None,
+            update_preview_raw: HashMap::new(),
+            update_preview_protos: HashMap::new(),
             search_view_mode: SearchViewMode::Grid,
             search_format_filter: SearchFormatFilter::All,
             search_status_filter: SearchStatusFilter::All,
@@ -1742,6 +1984,7 @@ impl AppState {
             search_hitboxes: Vec::new(),
             search_scroll: 0,
             download_modal_step: DownloadModalStep::Configure,
+            download_modal_tab: 0,
             download_modal_cursor: 0,
             download_quality_idx: 1,
             download_container: DownloadContainer::Mp4,
@@ -1750,6 +1993,10 @@ impl AppState {
             download_sub_embed_mode: SubEmbedMode::SoftMux,
             download_batch_total: 0,
             download_batch_done: 0,
+            download_queue: std::collections::VecDeque::new(),
+            offline_library: Vec::new(),
+            download_library_cursor: 0,
+            download_modal_rect: None,
             download_hitboxes: Vec::new(),
             last_click_target: None,
             yielded_fullscreen_client: None,
@@ -1758,6 +2005,26 @@ impl AppState {
 
     pub fn is_sprout_mode(&self) -> bool {
         self.ui_mode.is_lite()
+    }
+
+    /// Downloaded offline episodes across all anime whose files currently exist on disk.
+    pub fn offline_library_present(&self) -> Vec<&crate::db::user::OfflineLibraryEntry> {
+        self.offline_library
+            .iter()
+            .filter(|e| std::path::Path::new(&e.file_path).exists())
+            .collect()
+    }
+
+    /// Total bytes occupied on disk by present offline vault entries.
+    pub fn offline_library_total_bytes(&self) -> u64 {
+        self.offline_library_present()
+            .iter()
+            .map(|e| {
+                std::fs::metadata(&e.file_path)
+                    .map(|m| m.len())
+                    .unwrap_or_else(|_| e.file_size.max(0) as u64)
+            })
+            .sum()
     }
 
     /// Queue a cover artwork load during a render pass if not already cached, in-flight,
@@ -2037,6 +2304,9 @@ impl AppState {
             let _ = stop_tx.send(());
         }
         self.now_playing = None;
+        if self.terminal_video.active {
+            self.terminal_video.reset();
+        }
     }
 
     /// Navigate back: Playback → Detail → Home
@@ -2520,6 +2790,7 @@ impl AppState {
         self.playback_focus_column = 0;
         self.playback_sub_focused = false;
         self.is_loading_subs = true;
+        self.is_probing_more_sources = false;
         self.pending_master_url = None;
         self.playback_audio_tracks.clear();
         self.playback_sub_languages = vec![
@@ -3222,5 +3493,159 @@ mod tests {
         state.open_detail(other);
         assert!(state.episode_metadata_generation > gen1);
         assert!(state.episode_raw_thumbnails.is_empty());
+    }
+
+    #[test]
+    fn test_modal_rect_for_proportions_are_bounded_and_distinct() {
+        let large = Rect::new(0, 0, 220, 64);
+        let fitted = modal_rect_for(large, &Screen::Settings, crate::config::ModalProportion::Fitted, false);
+        let balanced = modal_rect_for(large, &Screen::Settings, crate::config::ModalProportion::Balanced, false);
+        let classic = modal_rect_for(large, &Screen::Settings, crate::config::ModalProportion::Classic, false);
+        assert!(fitted.width <= balanced.width);
+        assert!(balanced.width <= classic.width);
+        assert!(fitted.height <= balanced.height);
+
+        // Compact terminal gracefully clamps inside frame bounds
+        let compact = Rect::new(0, 0, 80, 24);
+        let r = modal_rect_for(compact, &Screen::Settings, crate::config::ModalProportion::Fitted, true);
+        assert!(r.width <= compact.width && r.height <= compact.height);
+        let dl = download_modal_rect_for(compact, crate::config::ModalProportion::Fitted);
+        assert!(dl.width <= compact.width && dl.height <= compact.height);
+    }
+}
+
+/// Percentage-based centered rect helper.
+pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let w = ((r.width as u32 * percent_x.min(100) as u32) / 100)
+        .max(1)
+        .min(r.width as u32) as u16;
+    let h = ((r.height as u32 * percent_y.min(100) as u32) / 100)
+        .max(1)
+        .min(r.height as u32) as u16;
+    let x = r.x + r.width.saturating_sub(w) / 2;
+    let y = r.y + r.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+/// Content-fitted centered rect clamped between `[min_w, max_w]` and `[min_h, max_h]`
+/// while preserving outer padding `(pad_x, pad_y)` on large terminals and degrading cleanly on small ones.
+pub fn clamped_centered_rect(
+    frame_area: Rect,
+    pad_x: u16,
+    pad_y: u16,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> Rect {
+    let avail_w = frame_area.width.saturating_sub(pad_x.saturating_mul(2)).max(1);
+    let avail_h = frame_area.height.saturating_sub(pad_y.saturating_mul(2)).max(1);
+    let w = avail_w.min(max_w).max(min_w.min(avail_w));
+    let h = avail_h.min(max_h).max(min_h.min(avail_h));
+    let x = frame_area.x + frame_area.width.saturating_sub(w) / 2;
+    let y = frame_area.y + frame_area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+/// Content-fitted bounding box for the 2-Tab Download Manager & Offline Library modal.
+pub fn download_modal_rect_for(
+    frame_area: Rect,
+    proportion: crate::config::ModalProportion,
+) -> Rect {
+    use crate::config::ModalProportion;
+    match proportion {
+        ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 74, 92, 20, 26),
+        ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 74, 106, 20, 30),
+        ModalProportion::Classic => centered_rect(76, 74, frame_area),
+    }
+}
+
+/// Unified modal bounding box honoring `ModalProportion` & Sprout/Savage mode.
+/// Ensures consistent sizing across displays and exact click-outside-to-close hit-testing.
+pub fn modal_rect_for(
+    frame_area: Rect,
+    screen: &Screen,
+    proportion: crate::config::ModalProportion,
+    is_sprout: bool,
+) -> Rect {
+    use crate::config::ModalProportion;
+    match screen {
+        Screen::Settings => match proportion {
+            ModalProportion::Fitted => {
+                if is_sprout {
+                    clamped_centered_rect(frame_area, 4, 2, 88, 114, 20, 28)
+                } else {
+                    clamped_centered_rect(frame_area, 4, 2, 92, 124, 22, 32)
+                }
+            }
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 92, 140, 22, 38),
+            ModalProportion::Classic => {
+                if frame_area.width < 110 || frame_area.height < 30 {
+                    centered_rect(94, 92, frame_area)
+                } else {
+                    centered_rect(84, 78, frame_area)
+                }
+            }
+        },
+        Screen::PlaybackOptions => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 76, 110, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 76, 126, 22, 34),
+            ModalProportion::Classic => centered_rect(82, 80, frame_area),
+        },
+        Screen::CastModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 86, 18, 24),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 98, 18, 28),
+            ModalProportion::Classic => centered_rect(68, 66, frame_area),
+        },
+        Screen::RemoteModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 96, 22, 34),
+            ModalProportion::Classic => centered_rect(68, 78, frame_area),
+        },
+        Screen::QueueModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 84, 120, 22, 32),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 84, 136, 22, 36),
+            ModalProportion::Classic => centered_rect(86, 82, frame_area),
+        },
+        Screen::UpdateModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 86, 126, 22, 34),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 86, 142, 22, 38),
+            ModalProportion::Classic => centered_rect(80, 76, frame_area),
+        },
+        Screen::Calendar => match proportion {
+            ModalProportion::Fitted => {
+                let (px, py) = if frame_area.width < 115 || frame_area.height < 34 {
+                    (1, 1)
+                } else {
+                    (4, 2)
+                };
+                clamped_centered_rect(frame_area, px, py, 88, 138, 22, 36)
+            }
+            ModalProportion::Balanced => {
+                let (px, py) = if frame_area.width < 115 || frame_area.height < 34 {
+                    (1, 1)
+                } else {
+                    (4, 2)
+                };
+                clamped_centered_rect(frame_area, px, py, 88, 152, 22, 40)
+            }
+            ModalProportion::Classic => centered_rect(94, 90, frame_area),
+        },
+        Screen::AniListLogin => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 76, 114, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 76, 128, 22, 34),
+            ModalProportion::Classic => centered_rect(84, 78, frame_area),
+        },
+        Screen::ProfileModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 70, 96, 20, 28),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 70, 110, 20, 32),
+            ModalProportion::Classic => centered_rect(76, 74, frame_area),
+        },
+        Screen::Setup => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 82, 118, 22, 32),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 82, 132, 22, 36),
+            ModalProportion::Classic => centered_rect(84, 80, frame_area),
+        },
+        _ => centered_rect(84, 80, frame_area),
     }
 }

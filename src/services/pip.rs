@@ -265,6 +265,10 @@ pub struct HyprClient {
     pub class: String,
     #[serde(default)]
     pub pid: u32,
+    #[serde(default)]
+    pub at: [i32; 2],
+    #[serde(default)]
+    pub size: [i32; 2],
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -518,7 +522,7 @@ pub fn build_hypr_legacy_fullscreen_batch(client: &HyprClient, enable: bool) -> 
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SwayNode {
     pub id: i64,
     #[serde(default)]
@@ -528,16 +532,22 @@ pub struct SwayNode {
     #[serde(default)]
     pub fullscreen_mode: i32,
     #[serde(default)]
+    pub rect: SwayOutputRect,
+    #[serde(default)]
     pub nodes: Vec<SwayNode>,
     #[serde(default)]
     pub floating_nodes: Vec<SwayNode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SwayOutputRect {
+    #[serde(default)]
     pub x: i32,
+    #[serde(default)]
     pub y: i32,
+    #[serde(default)]
     pub width: i32,
+    #[serde(default)]
     pub height: i32,
 }
 
@@ -1123,6 +1133,398 @@ pub async fn apply_linux_fullscreen(
     }
 }
 
+/// Walk parent PIDs from `start_pid` up toward PID 1 so we can locate Solus's own terminal window.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_mut, unused_variables))]
+fn collect_ancestor_pids(start_pid: u32) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    let mut cur = start_pid;
+    #[cfg(target_os = "linux")]
+    {
+        for _ in 0..32 {
+            if cur <= 1 || !pids.insert(cur) {
+                break;
+            }
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+                break;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                break;
+            };
+            let rest = &stat[rparen + 1..];
+            let mut parts = rest.split_whitespace();
+            let _state = parts.next();
+            let Some(ppid_str) = parts.next() else {
+                break;
+            };
+            let Ok(ppid) = ppid_str.parse::<u32>() else {
+                break;
+            };
+            cur = ppid;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        pids.insert(cur);
+    }
+    pids
+}
+
+/// Map a ratatui `viewport` inside `frame_area` proportionally onto logical compositor coordinates
+/// of Solus's terminal window (`term_win`), automatically handling any HiDPI scale or font size.
+pub fn map_viewport_to_screen_rect(
+    term_win: PipRect,
+    frame_area: ratatui::layout::Rect,
+    viewport: ratatui::layout::Rect,
+) -> PipRect {
+    let fw = frame_area.width.max(1) as i64;
+    let fh = frame_area.height.max(1) as i64;
+    let tw = term_win.width.max(160) as i64;
+    let th = term_win.height.max(90) as i64;
+
+    let rx = viewport.x.saturating_sub(frame_area.x) as i64;
+    let ry = viewport.y.saturating_sub(frame_area.y) as i64;
+    let rw = viewport.width as i64;
+    let rh = viewport.height as i64;
+
+    let x = term_win.x + ((rx * tw) / fw) as i32;
+    let y = term_win.y + ((ry * th) / fh) as i32;
+    let width = ((rw * tw) / fw).clamp(160, tw) as i32;
+    let height = ((rh * th) / fh).clamp(90, th) as i32;
+    PipRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_hypr_terminal_client<'a>(
+    clients: &'a [HyprClient],
+    ancestors: &HashSet<u32>,
+    mpv_addr: &str,
+) -> Option<&'a HyprClient> {
+    clients.iter().find(|c| {
+        c.mapped
+            && !c.address.is_empty()
+            && c.address != mpv_addr
+            && ancestors.contains(&c.pid)
+            && c.size[0] > 100
+            && c.size[1] > 100
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_sway_terminal_node<'a>(
+    node: &'a SwayNode,
+    ancestors: &HashSet<u32>,
+    mpv_con_id: i64,
+) -> Option<&'a SwayNode> {
+    if node.id != mpv_con_id
+        && node.pid.is_some_and(|p| ancestors.contains(&p))
+        && node.rect.width > 100
+        && node.rect.height > 100
+    {
+        return Some(node);
+    }
+    for child in node.floating_nodes.iter().chain(node.nodes.iter()) {
+        if let Some(found) = find_sway_terminal_node(child, ancestors, mpv_con_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Compute the exact logical inner cell-grid rect of Solus's terminal window by subtracting
+/// Kitty/Ghostty's symmetric `window_padding_width` using `TIOCGWINSZ` (`window_size()`) + monitor scale.
+#[cfg(target_os = "linux")]
+fn resolve_terminal_inner_grid_rect(term_c: &HyprClient, monitors: &[HyprMonitor]) -> PipRect {
+    let outer = PipRect {
+        x: term_c.at[0],
+        y: term_c.at[1],
+        width: term_c.size[0],
+        height: term_c.size[1],
+    };
+    let scale = monitors
+        .iter()
+        .find(|m| m.id == term_c.monitor)
+        .or_else(|| monitors.iter().find(|m| m.focused))
+        .map(|m| if m.scale.is_finite() && m.scale > 0.1 { m.scale } else { 1.0 })
+        .unwrap_or(1.0);
+    if let Ok(ws) = crossterm::terminal::window_size() {
+        if ws.width > 0 && ws.height > 0 {
+            let grid_w = ((ws.width as f64) / scale).round() as i32;
+            let grid_h = ((ws.height as f64) / scale).round() as i32;
+            if grid_w >= 160 && grid_w <= outer.width && grid_h >= 90 && grid_h <= outer.height {
+                let pad_x = (outer.width - grid_w) / 2;
+                let pad_y = (outer.height - grid_h) / 2;
+                return PipRect {
+                    x: outer.x + pad_x,
+                    y: outer.y + pad_y,
+                    width: grid_w,
+                    height: grid_h,
+                };
+            }
+        }
+    }
+    outer
+}
+
+#[cfg(target_os = "linux")]
+fn cached_self_ancestor_pids() -> &'static HashSet<u32> {
+    static SELF_ANCESTOR_PIDS: OnceLock<HashSet<u32>> = OnceLock::new();
+    SELF_ANCESTOR_PIDS.get_or_init(|| collect_ancestor_pids(std::process::id()))
+}
+
+/// Apply split-overlay geometry on Hyprland.
+/// On initial map (`!mpv.floating`), runs float+resize first with a 35ms settle so Hyprland never
+/// clamps `move` against mpv's wider initial size. On subsequent drags/hides, sends resize+move in
+/// one single `hyprctl` call for low-latency dragging.
+#[cfg(target_os = "linux")]
+async fn apply_hypr_split_overlay_rect(
+    mpv: &HyprClient,
+    target: PipRect,
+    term_addr: Option<&str>,
+) -> PipApplyOutcome {
+    let addr = format!("address:{}", mpv.address);
+    let use_lua = hypr_supports_lua_eval().await;
+    let needs_two_phase = !mpv.floating || mpv.fullscreen != 0;
+
+    let res = if needs_two_phase {
+        if use_lua {
+            let mut p1 = Vec::new();
+            if mpv.fullscreen != 0 {
+                p1.push(format!(
+                    "hl.dispatch(hl.dsp.window.fullscreen({{ window = '{addr}', action = 'unset' }}))"
+                ));
+            }
+            if !mpv.floating {
+                p1.push(format!(
+                    "hl.dispatch(hl.dsp.window.float({{ window = '{addr}', action = 'set' }}))"
+                ));
+            }
+            p1.push(format!(
+                "hl.dispatch(hl.dsp.window.resize({{ window = '{addr}', x = {}, y = {}, relative = false }}))",
+                target.width, target.height
+            ));
+            let _ = exec_hypr_script_or_batch(Some(p1.join("; ")), None).await;
+        } else {
+            let mut p1 = Vec::new();
+            if mpv.fullscreen != 0 {
+                p1.push(format!("dispatch fullscreen 0,{addr}"));
+            }
+            if !mpv.floating {
+                p1.push(format!("dispatch setfloating {addr}"));
+            }
+            p1.push(format!(
+                "dispatch resizewindowpixel exact {} {},{addr}",
+                target.width, target.height
+            ));
+            let _ = exec_hypr_script_or_batch(None, Some(p1.join("; "))).await;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+
+        if use_lua {
+            let mut p2 = vec![format!(
+                "hl.dispatch(hl.dsp.window.move({{ window = '{addr}', x = {}, y = {}, relative = false }}))",
+                target.x, target.y
+            )];
+            if !mpv.pinned {
+                p2.push(format!(
+                    "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'set' }}))"
+                ));
+            }
+            exec_hypr_script_or_batch(Some(p2.join("; ")), None).await
+        } else {
+            let mut p2 = vec![format!(
+                "dispatch movewindowpixel exact {} {},{addr}",
+                target.x, target.y
+            )];
+            if !mpv.pinned {
+                p2.push(format!("dispatch pin {addr}"));
+            }
+            exec_hypr_script_or_batch(None, Some(p2.join("; "))).await
+        }
+    } else if use_lua {
+        let mut stmts = vec![
+            format!(
+                "hl.dispatch(hl.dsp.window.resize({{ window = '{addr}', x = {}, y = {}, relative = false }}))",
+                target.width, target.height
+            ),
+            format!(
+                "hl.dispatch(hl.dsp.window.move({{ window = '{addr}', x = {}, y = {}, relative = false }}))",
+                target.x, target.y
+            ),
+        ];
+        if !mpv.pinned {
+            stmts.push(format!(
+                "hl.dispatch(hl.dsp.window.pin({{ window = '{addr}', action = 'set' }}))"
+            ));
+        }
+        exec_hypr_script_or_batch(Some(stmts.join("; ")), None).await
+    } else {
+        let mut cmds = vec![
+            format!(
+                "dispatch resizewindowpixel exact {} {},{addr}",
+                target.width, target.height
+            ),
+            format!(
+                "dispatch movewindowpixel exact {} {},{addr}",
+                target.x, target.y
+            ),
+        ];
+        if !mpv.pinned {
+            cmds.push(format!("dispatch pin {addr}"));
+        }
+        exec_hypr_script_or_batch(None, Some(cmds.join("; "))).await
+    };
+
+    if needs_two_phase {
+        if let Some(ta) = term_addr {
+            let refocus = format!("dispatch focuswindow address:{ta}");
+            let _ = tokio::process::Command::new("hyprctl")
+                .args(["--batch", &refocus])
+                .output()
+                .await;
+        }
+    }
+    res
+}
+
+/// Pin, resize, hide, or restore a borderless GPU `mpv` window directly over Solus's Split Screen
+/// viewport rectangle without stealing keyboard focus from Solus's terminal.
+pub async fn sync_gpu_overlay_window(
+    player_pid: Option<u32>,
+    frame_area: ratatui::layout::Rect,
+    viewport: Option<ratatui::layout::Rect>,
+    wait_for_map: bool,
+) -> PipApplyOutcome {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (player_pid, frame_area, viewport, wait_for_map);
+        PipApplyOutcome::NotNeeded
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match detect_linux_pip_backend() {
+            LinuxPipBackend::Hyprland => {
+                let Some(mpv) = find_mapped_hypr_client(player_pid, wait_for_map).await else {
+                    return PipApplyOutcome::WindowNotFound;
+                };
+                let Ok(clients) = hyprctl_json::<Vec<HyprClient>>("clients").await else {
+                    return PipApplyOutcome::Failed("hyprctl clients failed".to_string());
+                };
+                let monitors = hyprctl_json::<Vec<HyprMonitor>>("monitors")
+                    .await
+                    .unwrap_or_default();
+                let ancestors = cached_self_ancestor_pids();
+                let term = find_hypr_terminal_client(&clients, ancestors, &mpv.address);
+
+                if let Some(vp) = viewport {
+                    let Some(term_c) = term else {
+                        return PipApplyOutcome::WindowNotFound;
+                    };
+                    let inner_grid = resolve_terminal_inner_grid_rect(term_c, &monitors);
+                    let target = map_viewport_to_screen_rect(inner_grid, frame_area, vp);
+                    let res =
+                        apply_hypr_split_overlay_rect(&mpv, target, Some(&term_c.address)).await;
+                    if wait_for_map {
+                        // Re-verify exact lock at 350ms and 1100ms in case mpv/Hyprland applies a
+                        // late configure event when the first video frame arrives.
+                        for delay_ms in [350u64, 750u64] {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            let Ok(clients2) = hyprctl_json::<Vec<HyprClient>>("clients").await else {
+                                break;
+                            };
+                            let pids = player_pid
+                                .map(collect_pid_and_descendants)
+                                .unwrap_or_default();
+                            if let (Some(mpv2), Some(term2)) = (
+                                find_hypr_target_client(&clients2, &pids),
+                                find_hypr_terminal_client(&clients2, ancestors, &mpv.address),
+                            ) {
+                                let g2 = resolve_terminal_inner_grid_rect(term2, &monitors);
+                                let t2 = map_viewport_to_screen_rect(g2, frame_area, vp);
+                                if (mpv2.at[0] - t2.x).abs() > 3
+                                    || (mpv2.at[1] - t2.y).abs() > 3
+                                    || (mpv2.size[0] - t2.width).abs() > 3
+                                    || (mpv2.size[1] - t2.height).abs() > 3
+                                {
+                                    let _ = apply_hypr_split_overlay_rect(
+                                        mpv2,
+                                        t2,
+                                        Some(&term2.address),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    res
+                } else {
+                    // Temporarily park the GPU overlay off-screen while a TUI modal/menu is open
+                    let hidden = PipRect {
+                        x: -4000,
+                        y: -4000,
+                        width: mpv.size[0].max(320),
+                        height: mpv.size[1].max(180),
+                    };
+                    apply_hypr_split_overlay_rect(
+                        &mpv,
+                        hidden,
+                        term.map(|t| t.address.as_str()),
+                    )
+                    .await
+                }
+            }
+            LinuxPipBackend::Sway => {
+                let Some(con_id) = find_sway_con(player_pid, wait_for_map).await else {
+                    return PipApplyOutcome::WindowNotFound;
+                };
+                let Ok(tree) = swaymsg_json::<SwayNode>("get_tree").await else {
+                    return PipApplyOutcome::Failed("swaymsg get_tree failed".to_string());
+                };
+                let ancestors = cached_self_ancestor_pids();
+                let term = find_sway_terminal_node(&tree, ancestors, con_id);
+                let cmd = if let Some(vp) = viewport {
+                    let Some(term_n) = term else {
+                        return PipApplyOutcome::WindowNotFound;
+                    };
+                    let term_rect = PipRect {
+                        x: term_n.rect.x,
+                        y: term_n.rect.y,
+                        width: term_n.rect.width,
+                        height: term_n.rect.height,
+                    };
+                    let r = map_viewport_to_screen_rect(term_rect, frame_area, vp);
+                    format!(
+                        "[con_id={con_id}] scratchpad show; [con_id={con_id}] fullscreen disable, floating enable, border none, sticky enable, resize set {} px {} px, move position {} px {} px; [con_id={}] focus",
+                        r.width, r.height, r.x, r.y, term_n.id
+                    )
+                } else if let Some(term_n) = term {
+                    format!(
+                        "[con_id={con_id}] move scratchpad; [con_id={}] focus",
+                        term_n.id
+                    )
+                } else {
+                    format!("[con_id={con_id}] move scratchpad")
+                };
+                match tokio::process::Command::new("swaymsg")
+                    .arg(&cmd)
+                    .output()
+                    .await
+                {
+                    Ok(_) => PipApplyOutcome::Applied,
+                    Err(e) => PipApplyOutcome::Failed(format!("swaymsg failed: {e}")),
+                }
+            }
+            LinuxPipBackend::UnsupportedWayland(de) => PipApplyOutcome::UnsupportedCompositor(de),
+            LinuxPipBackend::X11OrNative => PipApplyOutcome::NotNeeded,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,6 +1598,7 @@ mod tests {
                 workspace: HyprWorkspaceRef { id: 1 },
                 class: "kitty".to_string(),
                 pid: 1001,
+                ..Default::default()
             },
             HyprClient {
                 address: "0x222".to_string(),
@@ -1207,6 +1610,7 @@ mod tests {
                 workspace: HyprWorkspaceRef { id: 1 },
                 class: "mpv".to_string(),
                 pid: 2002,
+                ..Default::default()
             },
         ];
         let pids: HashSet<u32> = [2002].into_iter().collect();
@@ -1230,6 +1634,7 @@ mod tests {
             workspace: HyprWorkspaceRef { id: 2 },
             class: "kitty".to_string(),
             pid: 1001,
+            ..Default::default()
         };
         let mpv = HyprClient {
             address: "0xbbb".to_string(),
@@ -1241,6 +1646,7 @@ mod tests {
             workspace: HyprWorkspaceRef { id: 2 },
             class: SOLUS_WAYLAND_APP_ID.to_string(),
             pid: 2002,
+            ..Default::default()
         };
         let clients = vec![term.clone(), mpv.clone()];
         let obs = find_obstructing_fullscreen_client(&clients, &mpv).unwrap();
@@ -1267,6 +1673,7 @@ mod tests {
             workspace: HyprWorkspaceRef::default(),
             class: SOLUS_WAYLAND_APP_ID.to_string(),
             pid: 4242,
+            ..Default::default()
         };
         let rect = PipRect {
             x: 1096,
@@ -1291,5 +1698,22 @@ mod tests {
         assert!(fs_lua.contains("hl.dsp.window.pin({ window = 'address:0xdeadbeef', action = 'unset' })"));
         assert!(fs_lua.contains("hl.dsp.window.float({ window = 'address:0xdeadbeef', action = 'unset' })"));
         assert!(fs_lua.contains("hl.dsp.window.fullscreen({ window = 'address:0xdeadbeef', action = 'set' })"));
+    }
+
+    #[test]
+    fn test_map_viewport_to_screen_rect_exact_split_projection() {
+        let term = PipRect {
+            x: 20,
+            y: 40,
+            width: 1600,
+            height: 900,
+        };
+        let frame = ratatui::layout::Rect::new(0, 0, 160, 45);
+        let vp = ratatui::layout::Rect::new(80, 10, 78, 22);
+        let mapped = map_viewport_to_screen_rect(term, frame, vp);
+        assert_eq!(mapped.x, 20 + 800);
+        assert_eq!(mapped.y, 40 + 200);
+        assert_eq!(mapped.width, 780);
+        assert_eq!(mapped.height, 440);
     }
 }

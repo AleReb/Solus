@@ -8,7 +8,7 @@
 use crate::config::{Anime4KMode, DebandMode, MotionMode, NetworkMode, PerformanceMode, Player};
 use crate::error::{AppError, Result};
 use crate::services::platform::{detect_device_profile, detect_player_capabilities};
-use crate::services::shaders::mpv_mastering_kv_flags;
+use crate::services::shaders::mpv_mastering_kv_flags_with_hwdec;
 use std::{
     env,
     io::Write,
@@ -193,6 +193,15 @@ pub struct PlayOptions {
     /// 24fps anime panning cadence & temporal interpolation
     #[serde(default)]
     pub motion_mode: MotionMode,
+    /// Cross-platform hardware/software video decoding recipe
+    #[serde(default)]
+    pub hwdec_mode: crate::config::HwdecMode,
+    /// True when Solus is in Sprout mode (drives Sprout vs Savage mpv HUD separation)
+    #[serde(default)]
+    pub is_sprout: bool,
+    /// Where and how video renders (Native Window, Terminal Box, GPU Split Overlay, Retro/Half-Block)
+    #[serde(default)]
+    pub video_display_mode: crate::config::VideoDisplayMode,
     /// HTTP Referer header required by the active stream provider CDN
     #[serde(default)]
     pub referer: Option<String>,
@@ -647,6 +656,11 @@ mp.add_forced_key_binding("#", "solus-cycle-audio-hash", solus_cycle_audio)
 mp.add_forced_key_binding("SHARP", "solus-cycle-audio-sharp", solus_cycle_audio)
 mp.add_forced_key_binding("Ctrl+a", "solus-cycle-audio-ctrl", solus_cycle_audio)
 
+-- Forward declarations for HUD state & renderers used by IPC handlers above their definitions
+local hud_visible = false
+local render_info_hud
+local render_player_buttons
+
 -- =============================================================================
 -- 2. Picture-in-Picture (PiP) Floating Window Controller ([p] / [P])
 -- =============================================================================
@@ -703,7 +717,7 @@ mp.register_script_message("solus-pip-sync", function(active_s, idx_s)
         pip_idx = (math.floor(idx_num) % #pip_presets) + 1
     end
     pip_active = next_active
-    if hud_visible then render_info_hud() end
+    if hud_visible and render_info_hud then pcall(render_info_hud) end
 end)
 
 mp.add_forced_key_binding("p", "solus-toggle-pip", toggle_pip)
@@ -777,7 +791,6 @@ mp.add_forced_key_binding("g", "solus-cycle-perf", cycle_perf_preset)
 local hud_ov = mp.create_osd_overlay("ass-events")
 hud_ov.res_x = 1280
 hud_ov.res_y = 720
-local hud_visible = false
 local sub_bar_open = false
 local hud_pinned = false
 local hud_tick_timer = nil
@@ -810,6 +823,22 @@ local function fmt_speed(bps)
     return string.format("%d B/s", math.floor(bps))
 end
 
+local hud_ui_mode = mp.get_opt("solus_ui_mode") or "savage"
+local host_on_battery = false
+local host_battery_pct = nil
+local host_therm_tier = 0
+local host_temp_c = nil
+
+mp.register_script_message("solus-host-thermal", function(batt_s, pct_s, tier_s, temp_s)
+    host_on_battery = (batt_s == "1")
+    local p = tonumber(pct_s)
+    host_battery_pct = (p and p >= 0) and p or nil
+    host_therm_tier = tonumber(tier_s) or 0
+    local tc = tonumber(temp_s)
+    host_temp_c = (tc and tc > 0) and tc or nil
+    if hud_visible and render_info_hud then pcall(render_info_hud) end
+end)
+
 local function hide_info_hud()
     hud_visible = false
     hud_pinned = false
@@ -817,9 +846,10 @@ local function hide_info_hud()
     if hud_tick_timer then hud_tick_timer:kill(); hud_tick_timer = nil end
     if hud_hide_timer then hud_hide_timer:kill(); hud_hide_timer = nil end
     hud_ov:remove()
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
-local function render_info_hud()
+render_info_hud = function()
     if not hud_visible then
         hud_ov:remove()
         return
@@ -900,53 +930,92 @@ local function render_info_hud()
     local buf_frac = math.min(1.0, c_dur / 60.0)
     local buf_w = math.max(12, math.floor(520 * buf_frac))
 
-    local ass = string.format(
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H18&\\p1}m 42 26 l 1238 26 l 1238 378 l 42 378{\\p0}\n" ..
-        "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HF8BD38&\\p1}m 42 26 l 1238 26 l 1238 378 l 42 378{\\p0}\n" ..
-        "{\\an7\\pos(66,42)\\bord0\\shad0\\fs19\\b1\\1c&HF8BD38&}◈ SOLUS INFO HUD   " ..
-        "{\\1c&H24BFFB&}[%s]   {\\1c&H99D334&}[%s]   {\\1c&HFA8BA7&}[%s]\n" ..
-        "{\\an7\\pos(66,70)\\bord0\\shad0\\fs24\\b1\\1c&HFA8BA7&}%s\n" ..
-        "{\\an7\\pos(66,102)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}%s / %s (%d%%)  ·  -%s left  ·  Speed %.2fx\n" ..
-        "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}\n" ..
-        "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&HFA8BA7&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}\n" ..
-        "{\\an7\\pos(66,150)\\bord0\\shad0\\fs16\\b1\\1c&HF8BD38&}▶ VIDEO & QUALITY\n" ..
-        "{\\an7\\pos(66,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Stream  : {\\1c&HFAF4F0&\\b1}%dx%d  %s\n" ..
-        "{\\an7\\pos(66,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HF8BD38&}%s  ·  %s\n" ..
-        "{\\an7\\pos(66,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Rate    : {\\1c&H99D334&}%.2f fps{\\1c&HC8B8A4&} (Disp %.0fHz)\n" ..
-        "{\\an7\\pos(66,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Decode  : {\\1c%s}%s\n" ..
-        "{\\an7\\pos(460,150)\\bord0\\shad0\\fs16\\b1\\1c&HFA8BA7&}♪ AUDIO & CHANNELS\n" ..
-        "{\\an7\\pos(460,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HFA8BA7&}%s  ·  %s\n" ..
-        "{\\an7\\pos(460,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Output  : {\\1c&HFAF4F0&}%s  ·  %d ch\n" ..
-        "{\\an7\\pos(460,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Volume  : {\\1c%s}%s {\\1c&HC8B8A4&}· Speed %.2fx\n" ..
-        "{\\an7\\pos(460,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Subs    : {\\1c&H24BFFB&}%s\n" ..
-        "{\\an7\\pos(860,150)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ MASTERING & ENGINE\n" ..
-        "{\\an7\\pos(860,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Shaders : {\\1c&HFA8BA7&}%s\n" ..
-        "{\\an7\\pos(860,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}VideoOut: {\\1c&H24BFFB&}%s\n" ..
-        "{\\an7\\pos(860,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Dropped : {\\1c%s}%d frames\n" ..
-        "{\\an7\\pos(860,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}A/V Sync: {\\1c&H99D334&}%+.1f ms\n" ..
-        "{\\an7\\pos(66,288)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ DEMUXER CACHE   {\\1c&HFAF4F0&\\b0}%.1fs ahead  ·  %.1f MiB  %s  ·  {\\1c%s}%s\n" ..
-        "{\\an7\\pos(66,314)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 520 0 l 520 10 l 0 10{\\p0}\n" ..
-        "{\\an7\\pos(66,314)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}\n" ..
-        "{\\an7\\pos(66,340)\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[Tab] Skip  [N] Next  [y] Snap Sub  {\\1c&H99D334&}[p/P] PiP  {\\1c&H24BFFB&}[a] Shaders [d] Deband [m] Motion  {\\1c&HFA8BA7&}[i/I] HUD [F1] Raw",
-        q_tag, win_badge, pin_badge,
-        mtitle,
-        fmt_clock(pos), fmt_clock(dur), math.floor(pct), fmt_clock(rem), spd,
-        prog_w, prog_w,
-        vw, vh, q_tag,
-        vcodec, vbit_s,
-        fps, disp_fps,
-        hw_col, hw_lbl,
-        acodec, abit_s,
-        sr_s, ch_n,
-        vol_col, vol_str, spd,
-        sub_lbl,
-        shader_state,
-        vo_full,
-        drop_col, drops,
-        avs * 1000.0,
-        c_dur, c_mib, (spd_txt ~= "") and ("· " .. spd_txt) or "", buf_col, buf_health,
-        buf_col, buf_w, buf_w
-    )
+    local pwr_txt = host_on_battery and (host_battery_pct and string.format("BAT %d%%", host_battery_pct) or "BAT") or "AC"
+    local tier_lbl = (host_therm_tier >= 3 and "CRITICAL") or (host_therm_tier == 2 and "SERIOUS") or (host_therm_tier == 1 and "FAIR") or "COOL"
+    local therm_col = (host_therm_tier >= 3 and "&H5E3FF4&") or (host_therm_tier == 2 and "&H24BFFB&") or (host_therm_tier == 1 and "&HF8BD38&") or "&H99D334&"
+    local temp_txt = host_temp_c and string.format("%.0f°C %s", host_temp_c, tier_lbl) or tier_lbl
+    local therm_frac = math.min(1.0, math.max(0.12, (host_temp_c and ((host_temp_c - 30.0) / 65.0)) or (host_therm_tier * 0.30 + 0.15)))
+    local therm_w = math.max(14, math.floor(420 * therm_frac))
+    local is_sprout = (hud_ui_mode == "sprout")
+
+    local ass
+    if is_sprout then
+        ass = string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H18&\\p1}m 42 26 l 1238 26 l 1238 286 l 42 286{\\p0}\n" ..
+            "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&H99D334&\\p1}m 42 26 l 1238 26 l 1238 286 l 42 286{\\p0}\n" ..
+            "{\\an7\\pos(66,42)\\bord0\\shad0\\fs19\\b1\\1c&H99D334&}◈ SOLUS SPROUT HUD   " ..
+            "{\\1c&H24BFFB&}[%s]   {\\1c&H99D334&}[%s]   {\\1c%s}[%s · %s]\n" ..
+            "{\\an7\\pos(66,70)\\bord0\\shad0\\fs24\\b1\\1c&HFA8BA7&}%s\n" ..
+            "{\\an7\\pos(66,102)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}%s / %s (%d%%)  ·  -%s left  ·  Speed %.2fx\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H99D334&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,154)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Picture : {\\1c&HFAF4F0&\\b1}%dx%d %s {\\b0\\1c%s}(%s)  {\\1c&HC8B8A4&}·  Audio: {\\1c%s}%s  {\\1c&HC8B8A4&}·  Subs: {\\1c&H24BFFB&}%s\n" ..
+            "{\\an7\\pos(66,184)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Buffer  : {\\1c%s}%s {\\1c&HFAF4F0&}(%.1fs ahead)  {\\1c&HC8B8A4&}·  Thermal: {\\1c%s}%s  {\\1c&HC8B8A4&}(%s)\n" ..
+            "{\\an7\\pos(66,214)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 520 0 l 520 8 l 0 8{\\p0}\n" ..
+            "{\\an7\\pos(66,214)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 8 l 0 8{\\p0}\n" ..
+            "{\\an7\\pos(66,244)\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[Tab] Skip  [N] Next  [y] Sync Sub  {\\1c&H99D334&}[p/P] PiP  {\\1c&HFA8BA7&}[i/I] HUD  [s] Switch to Savage for Pro Telemetry",
+            q_tag, win_badge, therm_col, pwr_txt, temp_txt,
+            mtitle,
+            fmt_clock(pos), fmt_clock(dur), math.floor(pct), fmt_clock(rem), spd,
+            prog_w, prog_w,
+            vw, vh, vcodec, hw_col, hw_lbl, vol_col, vol_str, sub_lbl,
+            buf_col, buf_health, c_dur, therm_col, temp_txt, pwr_txt,
+            buf_col, buf_w, buf_w
+        )
+    else
+        ass = string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H18&\\p1}m 42 26 l 1238 26 l 1238 386 l 42 386{\\p0}\n" ..
+            "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HF8BD38&\\p1}m 42 26 l 1238 26 l 1238 386 l 42 386{\\p0}\n" ..
+            "{\\an7\\pos(66,42)\\bord0\\shad0\\fs19\\b1\\1c&HF8BD38&}◈ SOLUS SAVAGE HUD   " ..
+            "{\\1c&H24BFFB&}[%s]   {\\1c&H99D334&}[%s]   {\\1c&HFA8BA7&}[%s]   {\\1c%s}[%s · %s]\n" ..
+            "{\\an7\\pos(66,70)\\bord0\\shad0\\fs24\\b1\\1c&HFA8BA7&}%s\n" ..
+            "{\\an7\\pos(66,102)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}%s / %s (%d%%)  ·  -%s left  ·  Speed %.2fx\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&HFA8BA7&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,150)\\bord0\\shad0\\fs16\\b1\\1c&HF8BD38&}▶ VIDEO & QUALITY\n" ..
+            "{\\an7\\pos(66,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Stream  : {\\1c&HFAF4F0&\\b1}%dx%d  %s\n" ..
+            "{\\an7\\pos(66,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HF8BD38&}%s  ·  %s\n" ..
+            "{\\an7\\pos(66,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Rate    : {\\1c&H99D334&}%.2f fps{\\1c&HC8B8A4&} (Disp %.0fHz)\n" ..
+            "{\\an7\\pos(66,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Decode  : {\\1c%s}%s\n" ..
+            "{\\an7\\pos(460,150)\\bord0\\shad0\\fs16\\b1\\1c&HFA8BA7&}♪ AUDIO & CHANNELS\n" ..
+            "{\\an7\\pos(460,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HFA8BA7&}%s  ·  %s\n" ..
+            "{\\an7\\pos(460,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Output  : {\\1c&HFAF4F0&}%s  ·  %d ch\n" ..
+            "{\\an7\\pos(460,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Volume  : {\\1c%s}%s {\\1c&HC8B8A4&}· Speed %.2fx\n" ..
+            "{\\an7\\pos(460,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Subs    : {\\1c&H24BFFB&}%s\n" ..
+            "{\\an7\\pos(860,150)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ MASTERING & ENGINE\n" ..
+            "{\\an7\\pos(860,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Shaders : {\\1c&HFA8BA7&}%s\n" ..
+            "{\\an7\\pos(860,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}VideoOut: {\\1c&H24BFFB&}%s\n" ..
+            "{\\an7\\pos(860,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Dropped : {\\1c%s}%d frames\n" ..
+            "{\\an7\\pos(860,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}A/V Sync: {\\1c&H99D334&}%+.1f ms\n" ..
+            "{\\an7\\pos(66,288)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ DEMUXER CACHE   {\\1c&HFAF4F0&\\b0}%.1fs ahead  ·  %.1f MiB  %s  ·  {\\1c%s}%s\n" ..
+            "{\\an7\\pos(66,314)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 520 0 l 520 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(66,314)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(680,288)\\bord0\\shad0\\fs16\\b1\\1c%s}◈ RESOURCE & THERMAL   {\\1c&HFAF4F0&\\b0}%s · %s\n" ..
+            "{\\an7\\pos(680,314)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 420 0 l 420 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(680,314)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(66,348)\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[Tab] Skip  [N] Next  [y] Snap Sub  {\\1c&H99D334&}[p/P] PiP  {\\1c&H24BFFB&}[a] Shaders [d] Deband [m] Motion  {\\1c&HFA8BA7&}[i/I] HUD [F1] Raw",
+            q_tag, win_badge, pin_badge, therm_col, pwr_txt, temp_txt,
+            mtitle,
+            fmt_clock(pos), fmt_clock(dur), math.floor(pct), fmt_clock(rem), spd,
+            prog_w, prog_w,
+            vw, vh, q_tag,
+            vcodec, vbit_s,
+            fps, disp_fps,
+            hw_col, hw_lbl,
+            acodec, abit_s,
+            sr_s, ch_n,
+            vol_col, vol_str, spd,
+            sub_lbl,
+            shader_state,
+            vo_full,
+            drop_col, drops,
+            avs * 1000.0,
+            c_dur, c_mib, (spd_txt ~= "") and ("· " .. spd_txt) or "", buf_col, buf_health,
+            buf_col, buf_w, buf_w,
+            therm_col, pwr_txt, temp_txt,
+            therm_col, therm_w, therm_w
+        )
+    end
     hud_ov.data = ass
     hud_ov:update()
 end
@@ -958,7 +1027,7 @@ local function ensure_hud_timer()
 end
 
 local function toggle_info_hud()
-    if hud_visible and not hud_pinned then
+    if hud_visible then
         hide_info_hud()
         return
     end
@@ -971,6 +1040,7 @@ local function toggle_info_hud()
     end)
     ensure_hud_timer()
     render_info_hud()
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
 local function pin_info_hud()
@@ -984,9 +1054,10 @@ local function pin_info_hud()
     sub_bar_open = true
     ensure_hud_timer()
     render_info_hud()
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
-mp.add_forced_key_binding("i", "solus-toggle-hud", pin_info_hud)
+mp.add_forced_key_binding("i", "solus-toggle-hud", toggle_info_hud)
 mp.add_forced_key_binding("I", "solus-pin-hud", pin_info_hud)
 
 -- =============================================================================
@@ -1159,7 +1230,7 @@ local function adjust_sub_delay(delta)
     if hud_visible then render_info_hud() end
 end
 
-local function render_player_buttons()
+render_player_buttons = function()
     active_hitboxes = {}
     local lines = {}
 
@@ -1468,27 +1539,39 @@ pub fn shared_mpv_kv_flags(
         global_kv.push("hr-seek=yes".to_string());
     }
 
-    if opts.auto_pip {
+    let ui_mode_opt = if opts.is_sprout { "sprout" } else { "savage" };
+    if opts.video_display_mode.is_gpu_overlay() {
+        global_kv.push("fullscreen=no".to_string());
+        global_kv.push("ontop=yes".to_string());
+        global_kv.push("border=no".to_string());
+        global_kv.push("keepaspect-window=yes".to_string());
+        global_kv.push("geometry=48%x48%-12-12".to_string());
+        global_kv.push(format!("script-opts=solus_ui_mode={ui_mode_opt}"));
+    } else if opts.auto_pip {
         global_kv.push("fullscreen=no".to_string());
         global_kv.push("ontop=yes".to_string());
         global_kv.push("border=no".to_string());
         global_kv.push("keepaspect-window=yes".to_string());
         global_kv.push("window-scale=0.30".to_string());
         global_kv.push("geometry=30%x30%-24-24".to_string());
-        global_kv.push("script-opts=solus_auto_pip=1".to_string());
-    } else if opts.auto_fullscreen {
-        global_kv.push("fullscreen=yes".to_string());
+        global_kv.push(format!("script-opts=solus_auto_pip=1,solus_ui_mode={ui_mode_opt}"));
+    } else {
+        if opts.auto_fullscreen {
+            global_kv.push("fullscreen=yes".to_string());
+        }
+        global_kv.push(format!("script-opts=solus_ui_mode={ui_mode_opt}"));
     }
 
     global_kv.extend(mpv_network_kv_args(opts.network_mode, opts.force_ipv4, is_local_file));
     global_kv.extend(mpv_direct_mp4_resilience_kv_args(direct_url));
 
     let has_shaders = opts.glsl_shaders.as_deref().is_some_and(|s| !s.is_empty());
-    global_kv.extend(mpv_mastering_kv_flags(
+    global_kv.extend(mpv_mastering_kv_flags_with_hwdec(
         opts.shader_mode,
         opts.performance_mode,
         opts.deband_mode,
         opts.motion_mode,
+        opts.hwdec_mode,
         has_shaders,
         dev,
         caps,
@@ -1884,6 +1967,139 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
         .map_err(|e| AppError::Player(format!("Failed to spawn ani-cli: {e}")))
 }
 
+/// Compute strict 16:9 pixel dimensions (`(width, height)`) for `--vo=kitty` so `mpv` never
+/// bakes black letterbox bars into a tall split-pane frame that would stretch when placed into
+/// the 16:9 terminal viewport.
+pub fn compute_kitty_16_9_pixel_size(
+    pane_cols: u16,
+    font_size: (u16, u16),
+    is_retro: bool,
+) -> (u32, u32) {
+    if is_retro {
+        return (320, 180);
+    }
+    let fw = font_size.0.max(6) as u32;
+    let raw_w = (pane_cols.saturating_sub(2).max(24) as u32).saturating_mul(fw);
+    // Align to even 16:9 pixels within crisp 480p..1080p bounds
+    let pw = ((raw_w.clamp(640, 1920) + 15) / 16) * 16;
+    let ph = ((pw * 9) / 16).clamp(360, 1080);
+    (pw, ph)
+}
+
+/// Spawn `mpv` configured for Solus's piped In-Terminal Video Box (`--vo=kitty` or `--vo=tct`).
+/// Returns `(Child, use_kitty, tct_cols, tct_rows)` so the caller can attach `spawn_terminal_video_reader`.
+pub fn spawn_terminal_video_mpv(
+    opts: &PlayOptions,
+    kitty_supported: bool,
+    box_cols: u16,
+    box_rows: u16,
+    font_size: (u16, u16),
+) -> Result<(tokio::process::Child, bool, u16, u16)> {
+    let direct_url = opts
+        .stream_url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| AppError::Player("Terminal Video Box requires a resolved stream URL or offline file".to_string()))?;
+
+    let mpv_bin = find_binary("mpv")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mpv".to_string());
+
+    let use_kitty = kitty_supported
+        && !matches!(
+            opts.video_display_mode,
+            crate::config::VideoDisplayMode::TerminalBoxHalfblock
+        );
+    let is_retro = matches!(
+        opts.video_display_mode,
+        crate::config::VideoDisplayMode::TerminalBoxRetro
+    );
+    // Aspect-lock TCT half-block cell grid to 16:9 (1 cell = 1x2 subpixels)
+    let tct_cols = box_cols.saturating_sub(2).clamp(32, 160);
+    let tct_rows_16_9 = (((tct_cols as f64) * 9.0 / 16.0) / 2.0).round() as u16;
+    let tct_rows = tct_rows_16_9.min(box_rows.saturating_sub(3).max(12)).clamp(12, 64);
+
+    let mut cmd = tokio::process::Command::new(&mpv_bin);
+    cmd.args([
+        "--really-quiet",
+        "--no-terminal",
+        "--no-input-terminal",
+        "--ytdl=no",
+        "--keep-open=no",
+        "--audio-stream-silence=yes",
+    ]);
+
+    if use_kitty {
+        let (px_w, px_h) = compute_kitty_16_9_pixel_size(box_cols, font_size, is_retro);
+        cmd.arg("--vo=kitty");
+        cmd.arg("--vo-kitty-alt-screen=no");
+        cmd.arg("--vo-kitty-config-clear=no");
+        cmd.arg(format!("--vo-kitty-width={px_w}"));
+        cmd.arg(format!("--vo-kitty-height={px_h}"));
+        cmd.arg("--vo-kitty-cols=80");
+        cmd.arg("--vo-kitty-rows=24");
+        cmd.arg("--vf=fps=30");
+        #[cfg(target_os = "linux")]
+        cmd.arg("--vo-kitty-use-shm=yes");
+    } else {
+        cmd.arg("--vo=tct");
+        cmd.arg("--vo-tct-algo=half-blocks");
+        cmd.arg("--vo-tct-256=no");
+        cmd.arg(format!("--vo-tct-width={tct_cols}"));
+        cmd.arg(format!("--vo-tct-height={tct_rows}"));
+        cmd.arg("--vf=fps=20");
+    }
+
+    let is_local_file = !direct_url.starts_with("http://") && !direct_url.starts_with("https://");
+    if !is_local_file {
+        let ref_url = opts
+            .referer
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("https://zokoanime.video/");
+        cmd.arg(format!("--referrer={ref_url}"));
+        for kv in mpv_network_kv_args(opts.network_mode, opts.force_ipv4, false) {
+            cmd.arg(format!("--{kv}"));
+        }
+    }
+
+    if let Some(ref sock) = opts.ipc_socket {
+        cmd.arg(format!("--input-ipc-server={sock}"));
+    }
+    if let Some(pos) = opts.start_pos {
+        if pos > 1.0 {
+            cmd.arg(format!("--start={pos:.1}"));
+        }
+    }
+    if !opts.subtitles_disabled {
+        if let Some(ref sub) = opts.sub_url {
+            if !sub.is_empty() {
+                cmd.arg(format!("--sub-file={sub}"));
+            }
+        }
+    } else {
+        cmd.arg("--sid=no");
+    }
+    if opts.has_demuxed_audio {
+        for a_url in &opts.audio_urls {
+            if !a_url.is_empty() {
+                cmd.arg(format!("--audio-file={a_url}"));
+            }
+        }
+    }
+    cmd.arg(format!("--force-media-title={} Episode {}", opts.title, opts.episode));
+    cmd.arg(direct_url);
+
+    configure_player_process_group(&mut cmd);
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Player(format!("Failed to spawn terminal mpv: {e}")))?;
+    Ok((child, use_kitty, tct_cols, tct_rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1913,6 +2129,9 @@ mod tests {
             performance_mode: PerformanceMode::Balanced,
             deband_mode: DebandMode::Auto,
             motion_mode: MotionMode::Off,
+            hwdec_mode: crate::config::HwdecMode::AutoZeroCopy,
+            is_sprout: false,
+            video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
             referer: None,
             audio_urls: Vec::new(),
             has_demuxed_audio: false,
@@ -2046,5 +2265,11 @@ mod tests {
         assert!(!lua_text.contains("solus_hs_"));
         assert!(lua_text.contains("ctrl_skip_op") && lua_text.contains("ctrl_skip_ed") && lua_text.contains("ctrl_next_ep"));
         assert!(lua_text.contains("utf8_truncate"));
+        // Verify forward declarations precede all script-message handlers & `i` binds to `toggle_info_hud`
+        let fwd_pos = lua_text.find("local render_info_hud").expect("forward declaration missing");
+        let thermal_pos = lua_text.find("solus-host-thermal").expect("thermal handler missing");
+        let pip_pos = lua_text.find("solus-pip-sync").expect("pip handler missing");
+        assert!(fwd_pos < pip_pos && fwd_pos < thermal_pos);
+        assert!(lua_text.contains(r#"mp.add_forced_key_binding("i", "solus-toggle-hud", toggle_info_hud)"#));
     }
 }

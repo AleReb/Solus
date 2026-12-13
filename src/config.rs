@@ -668,6 +668,20 @@ struct ConfigFile {
     pub poster_size: PosterSize,
     #[serde(default)]
     pub home_rows: HomeRows,
+    #[serde(default)]
+    pub modal_proportion: ModalProportion,
+    #[serde(default)]
+    pub hwdec_mode: HwdecMode,
+    #[serde(default)]
+    pub thumbnail_style: ThumbnailStyle,
+    #[serde(default)]
+    pub video_display_mode: VideoDisplayMode,
+    #[serde(default = "default_download_fragments")]
+    pub download_concurrent_fragments: u8,
+    #[serde(default)]
+    pub download_rate_limit: Option<String>,
+    #[serde(default)]
+    pub download_dir_override: Option<String>,
 }
 
 impl From<Config> for ConfigFile {
@@ -702,6 +716,13 @@ impl From<Config> for ConfigFile {
             ui_mode: c.ui_mode,
             poster_size: c.poster_size,
             home_rows: c.home_rows,
+            modal_proportion: c.modal_proportion,
+            hwdec_mode: c.hwdec_mode,
+            thumbnail_style: c.thumbnail_style,
+            video_display_mode: c.video_display_mode,
+            download_concurrent_fragments: c.download_concurrent_fragments,
+            download_rate_limit: c.download_rate_limit,
+            download_dir_override: c.download_dir_override,
         }
     }
 }
@@ -738,6 +759,315 @@ impl From<ConfigFile> for Config {
             ui_mode: f.ui_mode,
             poster_size: f.poster_size,
             home_rows: f.home_rows,
+            modal_proportion: f.modal_proportion,
+            hwdec_mode: f.hwdec_mode,
+            thumbnail_style: f.thumbnail_style,
+            video_display_mode: f.video_display_mode,
+            download_concurrent_fragments: f.download_concurrent_fragments,
+            download_rate_limit: f.download_rate_limit,
+            download_dir_override: f.download_dir_override,
+        }
+    }
+}
+
+/// Where and how anime episodes are displayed when launched from Solus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoDisplayMode {
+    #[default]
+    NativeWindow,
+    TerminalBoxAuto,
+    GpuSplitOverlay,
+    TerminalBoxRetro,
+    TerminalBoxHalfblock,
+}
+
+impl VideoDisplayMode {
+    pub const ALL: [Self; 5] = [
+        Self::NativeWindow,
+        Self::TerminalBoxAuto,
+        Self::GpuSplitOverlay,
+        Self::TerminalBoxRetro,
+        Self::TerminalBoxHalfblock,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::NativeWindow => 0,
+            Self::TerminalBoxAuto => 1,
+            Self::GpuSplitOverlay => 2,
+            Self::TerminalBoxRetro => 3,
+            Self::TerminalBoxHalfblock => 4,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 5 {
+            0 => Self::NativeWindow,
+            1 => Self::TerminalBoxAuto,
+            2 => Self::GpuSplitOverlay,
+            3 => Self::TerminalBoxRetro,
+            _ => Self::TerminalBoxHalfblock,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 5)
+        } else {
+            Self::from_idx((i + 4) % 5)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NativeWindow => "Native Window",
+            Self::TerminalBoxAuto => "Terminal Box",
+            Self::GpuSplitOverlay => "GPU Split Overlay",
+            Self::TerminalBoxRetro => "Retro Term Box",
+            Self::TerminalBoxHalfblock => "Half-Block Box",
+        }
+    }
+
+    pub const fn is_terminal_box(self) -> bool {
+        !matches!(self, Self::NativeWindow)
+    }
+
+    pub const fn is_gpu_overlay(self) -> bool {
+        matches!(self, Self::GpuSplitOverlay)
+    }
+}
+
+/// Visual rendering style for anime covers & episode thumbnails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailStyle {
+    #[default]
+    FullHd,
+    RetroCrisp,
+    RetroLoFi,
+    ClassicHalfblock,
+}
+
+impl ThumbnailStyle {
+    pub const ALL: [Self; 4] = [
+        Self::FullHd,
+        Self::RetroCrisp,
+        Self::RetroLoFi,
+        Self::ClassicHalfblock,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::FullHd => 0,
+            Self::RetroCrisp => 1,
+            Self::RetroLoFi => 2,
+            Self::ClassicHalfblock => 3,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 4 {
+            0 => Self::FullHd,
+            1 => Self::RetroCrisp,
+            2 => Self::RetroLoFi,
+            _ => Self::ClassicHalfblock,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 4)
+        } else {
+            Self::from_idx((i + 3) % 4)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullHd => "Full HD",
+            Self::RetroCrisp => "Retro Crisp",
+            Self::RetroLoFi => "Retro Lo-Fi",
+            Self::ClassicHalfblock => "Classic Halfblock",
+        }
+    }
+}
+
+/// Cross-platform `mpv` video decoding recipe resolved against probed hardware capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HwdecMode {
+    #[default]
+    AutoZeroCopy,
+    #[serde(alias = "video_toolbox")]
+    FullGpu,
+    AutoSafe,
+    CpuSmoothQueue,
+    Off,
+}
+
+impl HwdecMode {
+    pub const ALL: [Self; 5] = [
+        Self::AutoZeroCopy,
+        Self::FullGpu,
+        Self::AutoSafe,
+        Self::CpuSmoothQueue,
+        Self::Off,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::AutoZeroCopy => 0,
+            Self::FullGpu => 1,
+            Self::AutoSafe => 2,
+            Self::CpuSmoothQueue => 3,
+            Self::Off => 4,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 5 {
+            0 => Self::AutoZeroCopy,
+            1 => Self::FullGpu,
+            2 => Self::AutoSafe,
+            3 => Self::CpuSmoothQueue,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 5)
+        } else {
+            Self::from_idx((i + 4) % 5)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoZeroCopy => "Auto Optimal",
+            Self::FullGpu => "Full GPU (Vulkan First)",
+            Self::AutoSafe => "Safe Compatibility",
+            Self::CpuSmoothQueue => "Smooth CPU Queue",
+            Self::Off => "Exact CPU (Reference)",
+        }
+    }
+
+    /// Resolve this decoding recipe against an explicit device profile and player capabilities.
+    pub fn resolve_mpv_hwdec(
+        self,
+        dev: &crate::services::platform::DeviceProfile,
+        caps: &crate::services::platform::PlayerCapabilities,
+    ) -> &'static str {
+        match self {
+            Self::AutoZeroCopy => {
+                if !dev.has_any_hw_decode() && caps.has_vd_queue {
+                    "no"
+                } else {
+                    dev.recommended_hwdec
+                }
+            }
+            Self::FullGpu => match dev.os_label.as_str() {
+                "macOS" => "videotoolbox",
+                "Windows" => {
+                    if caps.has_vulkan {
+                        "vulkan,d3d11va,auto-safe"
+                    } else {
+                        "d3d11va,auto-safe"
+                    }
+                }
+                _ => match dev.gpu_vendor {
+                    crate::services::platform::GpuVendor::Nvidia => "nvdec,vulkan,vaapi,auto-safe",
+                    crate::services::platform::GpuVendor::Apple => "vaapi,auto-safe",
+                    _ => {
+                        if caps.has_vulkan {
+                            "vulkan,vaapi,auto-safe"
+                        } else {
+                            "vaapi,auto-safe"
+                        }
+                    }
+                },
+            },
+            Self::AutoSafe => "auto-safe",
+            Self::CpuSmoothQueue | Self::Off => "no",
+        }
+    }
+
+    /// Whether this recipe should enable mpv's asynchronous video-decoder frame queue (`vd-queue-enable=yes`).
+    pub fn uses_vd_queue(
+        self,
+        dev: &crate::services::platform::DeviceProfile,
+        caps: &crate::services::platform::PlayerCapabilities,
+    ) -> bool {
+        caps.has_vd_queue
+            && match self {
+                Self::CpuSmoothQueue => true,
+                Self::AutoZeroCopy => !dev.has_any_hw_decode(),
+                _ => false,
+            }
+    }
+}
+
+/// Outer modal proportion preset for Settings, Playback, Download Manager & utility overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalProportion {
+    /// Content-fitted proportions eliminating dead space on macOS Kitty / Retina / 4K displays.
+    #[default]
+    #[serde(alias = "compact", alias = "snug")]
+    Fitted,
+    /// Extra breathing room for tall or ultrawide displays without unbounded sprawl.
+    #[serde(alias = "medium", alias = "comfort")]
+    Balanced,
+    /// Legacy spacious proportions (classic Solus sizing).
+    #[serde(alias = "spacious", alias = "legacy", alias = "large")]
+    Classic,
+}
+
+impl ModalProportion {
+    pub const ALL: [Self; 3] = [Self::Fitted, Self::Balanced, Self::Classic];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fitted => 0,
+            Self::Balanced => 1,
+            Self::Classic => 2,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 3 {
+            0 => Self::Fitted,
+            1 => Self::Balanced,
+            _ => Self::Classic,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fitted => "Fitted",
+            Self::Balanced => "Balanced",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Fitted => "Content-fitted, zero dead space on Retina/4K",
+            Self::Balanced => "Extra breathing room for tall displays",
+            Self::Classic => "Legacy spacious modal sizing",
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 3)
+        } else {
+            Self::from_idx((i + 2) % 3)
         }
     }
 }
@@ -926,6 +1256,31 @@ pub struct Config {
     /// Number of visible Home rows/shelves (Auto, 1 Row, 2 Rows, 3 Rows)
     #[serde(default)]
     pub home_rows: HomeRows,
+    /// Outer modal proportion preset (Fitted, Balanced, Classic)
+    #[serde(default)]
+    pub modal_proportion: ModalProportion,
+    /// Cross-platform mpv hardware/software video decoding recipe
+    #[serde(default)]
+    pub hwdec_mode: HwdecMode,
+    /// Visual rendering style for covers & episode thumbnails
+    #[serde(default)]
+    pub thumbnail_style: ThumbnailStyle,
+    /// Where and how anime video plays (Native Window, Terminal Box, GPU Split Overlay, Retro/Half-Block)
+    #[serde(default)]
+    pub video_display_mode: VideoDisplayMode,
+    /// Parallel HLS fragments for offline downloads (2..=16, default 16)
+    #[serde(default = "default_download_fragments")]
+    pub download_concurrent_fragments: u8,
+    /// Optional yt-dlp rate limit (e.g. "5M", "10M", None = unlimited)
+    #[serde(default)]
+    pub download_rate_limit: Option<String>,
+    /// Optional custom vault directory override (default ~/Movies/Solus)
+    #[serde(default)]
+    pub download_dir_override: Option<String>,
+}
+
+fn default_download_fragments() -> u8 {
+    16
 }
 
 impl Default for Config {
@@ -957,6 +1312,13 @@ impl Default for Config {
             ui_mode:          UiMode::default(),
             poster_size:      PosterSize::default(),
             home_rows:        HomeRows::default(),
+            modal_proportion: ModalProportion::default(),
+            hwdec_mode:       HwdecMode::default(),
+            thumbnail_style:  ThumbnailStyle::default(),
+            video_display_mode: VideoDisplayMode::default(),
+            download_concurrent_fragments: default_download_fragments(),
+            download_rate_limit: None,
+            download_dir_override: None,
         }
     }
 }
@@ -1754,6 +2116,13 @@ mod tests {
             ui_mode:          UiMode::Savage,
             poster_size:      PosterSize::Large,
             home_rows:        HomeRows::Two,
+            modal_proportion: ModalProportion::Balanced,
+            hwdec_mode:       HwdecMode::FullGpu,
+            thumbnail_style:  ThumbnailStyle::RetroCrisp,
+            video_display_mode: VideoDisplayMode::TerminalBoxAuto,
+            download_concurrent_fragments: 8,
+            download_rate_limit: Some("10M".to_string()),
+            download_dir_override: Some("/tmp/solus-vault".to_string()),
         };
         let serialized   = toml::to_string_pretty(&original).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();

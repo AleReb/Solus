@@ -38,7 +38,21 @@ pub struct PlaybackOptionsLayout {
 
 /// Compute invariant modal geometry from the full terminal frame.
 pub fn compute_layout(area: Rect) -> PlaybackOptionsLayout {
-    let modal_rect = centered_rect(84, 70, area);
+    compute_layout_for(area, crate::config::ModalProportion::default(), false)
+}
+
+/// Compute modal geometry honoring `ModalProportion` & Sprout/Savage mode.
+pub fn compute_layout_for(
+    area: Rect,
+    proportion: crate::config::ModalProportion,
+    is_sprout: bool,
+) -> PlaybackOptionsLayout {
+    let modal_rect = crate::state::modal_rect_for(
+        area,
+        &crate::state::Screen::PlaybackOptions,
+        proportion,
+        is_sprout,
+    );
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -163,7 +177,7 @@ fn clamp_label(text: &str, max_chars: usize) -> String {
 
 /// Render the playback options overlay on top of the detail screen.
 pub fn render_overlay(frame: &mut Frame, state: &AppState) {
-    let layout = compute_layout(frame.area());
+    let layout = compute_layout_for(frame.area(), state.modal_proportion, state.is_sprout_mode());
     frame.render_widget(Clear, layout.modal_rect);
     let theme = state.theme();
 
@@ -444,9 +458,15 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
         Style::default().fg(theme.border_idle)
     };
 
+    let p_title = match (p_focused, state.is_probing_more_sources) {
+        (true, true) => " 󰢹 Provider (Active · ↻) ",
+        (true, false) => " 󰢹 Provider (Active) ",
+        (false, true) => " 󰢹 Provider · ↻ ",
+        (false, false) => " 󰢹 Provider ",
+    };
     let p_block = Block::default()
         .title(Span::styled(
-            if p_focused { " 󰢹 Provider (Active) " } else { " 󰢹 Provider " },
+            p_title,
             Style::default()
                 .fg(if p_focused { theme.border_focus } else { theme.text_dim })
                 .add_modifier(Modifier::BOLD),
@@ -459,7 +479,7 @@ pub fn render_overlay(frame: &mut Frame, state: &AppState) {
     frame.render_widget(p_block, layout.provider_rect);
 
     let p_budget = (p_inner.width as usize).saturating_sub(7).max(4);
-    let p_items: Vec<ListItem> = if state.is_loading_subs {
+    let p_items: Vec<ListItem> = if state.is_loading_subs && state.playback_providers.is_empty() {
         vec![ListItem::new(Line::from(vec![
             Span::styled(" ⟳ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(clamp_label("Probing sources…", p_budget), Style::default().fg(theme.text_dim)),

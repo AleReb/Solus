@@ -189,8 +189,12 @@ enum AppMessage {
     ContinueWatchingUpdated(Vec<db::cache::Anime>),
     /// Home banner watched-episode count for the active anime
     BannerProgress(i64, usize),
+    /// Fastest-first progressive stream update emitted as soon as the first provider resolves
+    StreamInfoPartial(i64, u32, bool, u64, api::subtitles::StreamInfo, bool),
     /// Dynamic stream info (qualities, subtitles, master_url) detected for an anime episode
     StreamInfoDetected(i64, u32, bool, u64, api::subtitles::StreamInfo),
+    /// Background focused-episode hover prefetch finished (anime_id, ep, is_dub, Option<StreamInfo>)
+    EpisodePrefetchReady(i64, u32, bool, Option<api::subtitles::StreamInfo>),
     /// Airing status and next episode refreshed from AniList
     AiringStatusUpdated(i64, Option<String>, Option<i64>, Option<i64>),
     /// Local JSON archive import completed (stats or error message)
@@ -231,6 +235,8 @@ enum AppMessage {
     /// Offline downloaded episodes loaded from database (anime_id, map of ep -> file_path)
     #[allow(dead_code)]
     AnimeOfflineReady(i64, std::collections::HashMap<u32, String>),
+    /// Full offline vault library loaded across all anime
+    OfflineLibraryLoaded(Vec<db::user::OfflineLibraryEntry>),
     /// Background download + subtitle processing telemetry update
     DownloadProgress(state::ActiveDownloadState),
     /// Background episode download finished (anime_id, episode, file_path, optional_warning)
@@ -434,27 +440,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(cmd) = cli.command {
         match cmd {
             Commands::Doctor => {
-                let d = api::player::detect_dependencies();
-                let dev = services::platform::detect_device_profile();
-                let caps = services::platform::detect_player_capabilities();
-                println!("Solus v{} ({})", env!("CARGO_PKG_VERSION"), env!("SOLUS_GIT_SHA"));
-                println!("  mpv       : {}", if d.has_mpv { "READY" } else { "MISSING (install mpv)" });
-                #[cfg(windows)]
-                println!("  mpv.net   : {}", if d.has_mpvnet { "READY" } else { "not installed" });
-                #[cfg(target_os = "linux")]
-                println!("  Celluloid : {}", if d.has_celluloid { "READY" } else { "not installed" });
-                println!("  ani-cli   : {}", if d.has_ani_cli { "READY" } else { "optional (built-in providers active)" });
-                println!("  ffmpeg    : {}", if d.has_ffmpeg { "READY" } else { "MISSING (needed for downloads & SubSync)" });
-                println!("  GPU / OS  : {} ({} / {})", dev.gpu_label, dev.os_label, dev.display_server);
-                println!(
-                    "  VO Backend: {}",
-                    if caps.has_gpu_next { "gpu-next (libplacebo)" } else { "gpu (OpenGL)" }
-                );
-                #[cfg(target_os = "linux")]
-                println!(
-                    "  Vulkan ICD: {}",
-                    if services::platform::has_linux_vulkan_icd() { "DETECTED" } else { "not found (OpenGL fallback active)" }
-                );
+                services::doctor::run_doctor();
                 return Ok(());
             }
             Commands::Remote { port } => {
@@ -619,6 +605,10 @@ async fn main() -> anyhow::Result<()> {
     state.ui_mode = cfg.ui_mode;
     state.poster_size = cfg.poster_size;
     state.home_rows = cfg.home_rows;
+    state.modal_proportion = cfg.modal_proportion;
+    state.thumbnail_style = cfg.thumbnail_style;
+    state.video_display_mode = cfg.video_display_mode;
+    ui::components::cover::set_active_thumbnail_style(cfg.thumbnail_style);
     set_global_network_flags(cfg.network_mode, cfg.force_ipv4);
     state.playback_player_cursor = state.playback_players.iter().position(|p| *p == cfg.player).unwrap_or(0);
     if let Some(pb_settings) = db::user::get_profile_playback_settings(&pool, &state.active_profile_id).await {
@@ -627,6 +617,7 @@ async fn main() -> anyhow::Result<()> {
         state.preferred_subtitle_code.clear();
     }
     state.queue = services::queue::load_active_queue(&state.active_profile_id, boot_now as u64);
+    state.offline_library = db::user::get_all_offline_episodes(&pool).await.unwrap_or_default();
     {
         let mut st = state.remote_state.write().await;
         st.active_profile = state.active_profile_name.clone();
@@ -766,6 +757,7 @@ async fn main() -> anyhow::Result<()> {
     let mut needs_redraw = true;
     let mut last_screen = state.screen.clone();
     let mut last_update_poll = std::time::Instant::now();
+    let mut last_thermal_push = std::time::Instant::now();
 
     // ── Main event loop ───────────────────────────────────────────────────────
     loop {
@@ -1353,6 +1345,9 @@ async fn main() -> anyhow::Result<()> {
                         performance_mode: cfg.performance_mode,
                         deband_mode: cfg.deband_mode,
                         motion_mode: cfg.motion_mode,
+                        hwdec_mode: cfg.hwdec_mode,
+                        is_sprout: state.is_sprout_mode(),
+                        video_display_mode: cfg.video_display_mode,
                         referer: prov_referer,
                         audio_urls: chosen_audio_urls,
                         has_demuxed_audio: chosen_has_demuxed,
@@ -1912,7 +1907,79 @@ async fn main() -> anyhow::Result<()> {
                         state.banner_progress = Some((anime_id, watched));
                     }
                 }
+                AppMessage::StreamInfoPartial(anime_id, ep, is_dub, req_gen, mut info, still_probing) => {
+                    if req_gen == state.playback_request_generation
+                        && state.selected_anime.as_ref().is_some_and(|a| a.id == anime_id)
+                        && state.selected_episode == Some(ep)
+                        && state.pending_dub == is_dub
+                        && !info.providers.is_empty()
+                    {
+                        let prev_prov_id = state
+                            .playback_providers
+                            .get(state.playback_provider_cursor)
+                            .map(|p| p.id.clone());
+                        let prev_sub_code = state
+                            .playback_sub_languages
+                            .get(state.playback_sub_cursor)
+                            .map(|s| s.code.clone());
+                        let pref_sub = if let Some(ref code) = prev_sub_code {
+                            if !state.is_loading_subs && !code.is_empty() {
+                                code.clone()
+                            } else if !state.preferred_subtitle_code.trim().is_empty() {
+                                state.preferred_subtitle_code.clone()
+                            } else if is_dub {
+                                "none".to_string()
+                            } else {
+                                cfg.default_sub_lang.clone()
+                            }
+                        } else if !state.preferred_subtitle_code.trim().is_empty() {
+                            state.preferred_subtitle_code.clone()
+                        } else if is_dub {
+                            "none".to_string()
+                        } else {
+                            cfg.default_sub_lang.clone()
+                        };
+
+                        api::subtitles::SubtitleOption::ensure_none_option_first(&mut info.subtitles);
+                        state.playback_qualities = info.qualities;
+                        state.playback_sub_languages = info.subtitles;
+                        state.playback_audio_tracks = info.audio_tracks;
+                        state.playback_providers = info.providers;
+                        state.dub_available = Some(info.dub_available);
+                        state.pending_master_url = info.master_url;
+
+                        api::subtitles::sort_providers_for_sub_lang(&mut state.playback_providers, &pref_sub);
+                        if let Some(ref pid) = prev_prov_id {
+                            if let Some(idx) = state.playback_providers.iter().position(|p| &p.id == pid) {
+                                state.playback_provider_cursor = idx;
+                            }
+                        } else {
+                            state.playback_provider_cursor = 0;
+                        }
+                        state.playback_quality_cursor = state
+                            .playback_qualities
+                            .iter()
+                            .position(|q| q.label.eq_ignore_ascii_case(cfg.quality.as_str()))
+                            .unwrap_or(0);
+                        let (sub_idx, _) =
+                            api::subtitles::SubtitleOption::select_index_with_english_fallback(
+                                &state.playback_sub_languages,
+                                &pref_sub,
+                            );
+                        state.playback_sub_cursor = sub_idx;
+                        state.sync_active_provider();
+                        state.is_loading_subs = false;
+                        state.is_probing_more_sources = still_probing;
+                    }
+                }
                 AppMessage::StreamInfoDetected(anime_id, ep, is_dub, req_gen, mut info) => {
+                    if !info.providers.is_empty() || info.master_url.is_some() || !info.qualities.is_empty() {
+                        state.episode_prefetch.insert(
+                            (anime_id, ep, is_dub),
+                            info.clone(),
+                            std::time::Instant::now(),
+                        );
+                    }
                     if info.dub_available {
                         let pool_dub = pool.clone();
                         tokio::spawn(async move {
@@ -1991,6 +2058,7 @@ async fn main() -> anyhow::Result<()> {
                                 .insert((anime_id, ep, is_dub), ladder.clone());
                         }
                         state.is_loading_subs = false;
+                        state.is_probing_more_sources = false;
 
                         let r_state = state.remote_state.clone();
                         let r_subs: Vec<services::remote::RemoteSubtitleTrack> = state
@@ -2347,6 +2415,34 @@ async fn main() -> anyhow::Result<()> {
                         state.offline_episodes = offline;
                     }
                 }
+                AppMessage::OfflineLibraryLoaded(entries) => {
+                    state.offline_library = entries;
+                    let n = state.offline_library_present().len();
+                    if n == 0 {
+                        state.download_library_cursor = 0;
+                    } else {
+                        state.download_library_cursor = state.download_library_cursor.min(n - 1);
+                    }
+                }
+                AppMessage::EpisodePrefetchReady(anime_id, ep, is_dub, info_opt) => {
+                    let now_i = std::time::Instant::now();
+                    let ok = info_opt.as_ref().is_some_and(|info| {
+                        !info.providers.is_empty()
+                            || info.master_url.is_some()
+                            || !info.qualities.is_empty()
+                    });
+                    if let Some(info) = info_opt {
+                        if ok {
+                            if let Some(ref ladder) = info.ladder {
+                                state
+                                    .stream_ladder_cache
+                                    .insert((anime_id, ep, is_dub), ladder.clone());
+                            }
+                            state.episode_prefetch.insert((anime_id, ep, is_dub), info, now_i);
+                        }
+                    }
+                    state.episode_prefetch.finish((anime_id, ep, is_dub), ok, now_i);
+                }
                 AppMessage::DownloadProgress(dl_state) => {
                     state.active_download = Some(dl_state);
                 }
@@ -2356,6 +2452,13 @@ async fn main() -> anyhow::Result<()> {
                     if state.selected_anime.as_ref().is_some_and(|a| a.id == anime_id) {
                         state.offline_episodes.insert(ep, path);
                     }
+                    let pool_lib = pool.clone();
+                    let tx_lib = tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(entries) = db::user::get_all_offline_episodes(&pool_lib).await {
+                            let _ = tx_lib.send(AppMessage::OfflineLibraryLoaded(entries)).await;
+                        }
+                    });
                     if let Some(warn) = warning {
                         state.show_toast(
                             format!("󰄬 Ep {} saved (sidecar fallback: {})", ep, warn),
@@ -2364,10 +2467,12 @@ async fn main() -> anyhow::Result<()> {
                     } else {
                         state.show_toast(format!("󰄬 Episode {} downloaded offline!", ep), unix_now());
                     }
+                    pump_download_queue(&mut state, &pool, &cfg, &tx);
                 }
                 AppMessage::DownloadFailed(_anime_id, ep, err) => {
                     state.active_download = None;
                     state.show_toast(format!("Download failed for Ep {}: {}", ep, err), unix_now());
+                    pump_download_queue(&mut state, &pool, &cfg, &tx);
                 }
                 AppMessage::AnimeMalIdReady(anime_id, mal_id) => {
                     state.anime_mal_ids.insert(anime_id, mal_id);
@@ -2750,6 +2855,20 @@ async fn main() -> anyhow::Result<()> {
             let draw_res = terminal
                 .draw(|frame| {
                 state.ui_hitboxes.clear();
+                let modal_covering = state.is_download_modal_open
+                    || state.exit_confirm_open
+                    || state.mode_picker_open
+                    || state.context_menu.is_some()
+                    || state.watchlist_target_prompt.is_some()
+                    || state.synopsis_modal_open
+                    || state.is_batch_queue_modal_open
+                    || !matches!(state.screen, Screen::Home | Screen::Detail);
+                let (app_area, split_video_opt) = if state.terminal_video.active && !modal_covering {
+                    ui::terminal_video::compute_split_areas(frame.area(), &state)
+                } else {
+                    (frame.area(), None)
+                };
+                state.screen_area = Some(app_area);
                 let base_screen = state.current_base_screen();
                 match state.screen {
                     Screen::Home => {
@@ -2835,6 +2954,31 @@ async fn main() -> anyhow::Result<()> {
                         ui::queue::render_overlay(frame, &mut state);
                     }
                 }
+                if state.terminal_video.active {
+                    if let Some((div_opt, video_rect)) = split_video_opt {
+                        ui::terminal_video::render_terminal_video_box(
+                            frame,
+                            div_opt,
+                            video_rect,
+                            &mut state,
+                            modal_covering,
+                        );
+                        if state.terminal_video.context_menu.is_some() && !modal_covering {
+                            ui::terminal_video::render_terminal_video_context_menu(frame, &mut state);
+                        }
+                    } else {
+                        state.terminal_video.box_rect = None;
+                        state.terminal_video.divider_rect = None;
+                        state.terminal_video.last_video_viewport = None;
+                    }
+                }
+                if state.is_download_modal_open {
+                    ui::download::render_download_modal_with_vault(
+                        frame,
+                        &mut state,
+                        cfg.download_dir_override.as_deref(),
+                    );
+                }
                 if state.watchlist_target_prompt.is_some() {
                     ui::home::render_watchlist_target_modal(frame, &state);
                 }
@@ -2856,6 +3000,91 @@ async fn main() -> anyhow::Result<()> {
             let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
             draw_res?;
             needs_redraw = false;
+
+            let modal_covering_post = state.is_download_modal_open
+                || state.exit_confirm_open
+                || state.mode_picker_open
+                || state.context_menu.is_some()
+                || state.watchlist_target_prompt.is_some()
+                || state.synopsis_modal_open
+                || state.is_batch_queue_modal_open
+                || !matches!(state.screen, Screen::Home | Screen::Detail);
+
+            // Flush dedicated Kitty graphics video frame (`i=999_001`) atomically post-draw
+            if state.terminal_video.active && !state.terminal_video.is_gpu_overlay {
+                if modal_covering_post || state.terminal_video.last_video_viewport.is_none() {
+                    if !state.terminal_video.kitty_hidden {
+                        let _ = services::terminal_video::hide_kitty_video_placement(
+                            terminal.backend_mut(),
+                        );
+                        let _ = std::io::Write::flush(terminal.backend_mut());
+                        state.terminal_video.kitty_hidden = true;
+                    }
+                } else if let Some(vp) = state.terminal_video.last_video_viewport {
+                    let seq = state.terminal_video.slot.seq();
+                    let moved = state.terminal_video.last_kitty_area != Some(vp);
+                    if seq != state.terminal_video.last_kitty_seq {
+                        if let Some(services::terminal_video::TerminalVideoFrame::Kitty(kf)) =
+                            state.terminal_video.slot.snapshot()
+                        {
+                            let _ = kf.write_placed_in_place(terminal.backend_mut(), vp);
+                            let _ = std::io::Write::flush(terminal.backend_mut());
+                            state.terminal_video.last_kitty_seq = seq;
+                            state.terminal_video.last_kitty_area = Some(vp);
+                            state.terminal_video.kitty_hidden = false;
+                        }
+                    } else if (moved || state.terminal_video.kitty_hidden) && seq > 0 {
+                        let _ = services::terminal_video::place_existing_kitty_video(
+                            terminal.backend_mut(),
+                            vp,
+                        );
+                        let _ = std::io::Write::flush(terminal.backend_mut());
+                        state.terminal_video.last_kitty_area = Some(vp);
+                        state.terminal_video.kitty_hidden = false;
+                    }
+                }
+            }
+
+            // Engine B: Keep borderless GPU `mpv` window pixel-locked to Solus's Split Screen viewport
+            // and auto-hide whenever any TUI modal or Right-Click Context Menu opens.
+            if state.terminal_video.active && state.terminal_video.is_gpu_overlay {
+                let desired_vp = if modal_covering_post {
+                    None
+                } else {
+                    state.terminal_video.last_video_viewport
+                };
+                let desired_vis = desired_vp.is_some();
+                let vis_changed = state.terminal_video.last_overlay_visible != Some(desired_vis);
+                let rect_changed = state.terminal_video.last_overlay_rect != desired_vp;
+                let drag_ready = !state.terminal_video.dragging_divider
+                    || state
+                        .terminal_video
+                        .last_overlay_sync
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(25));
+                if vis_changed || (rect_changed && drag_ready) {
+                    state.terminal_video.last_overlay_rect = desired_vp;
+                    state.terminal_video.last_overlay_visible = Some(desired_vis);
+                    state.terminal_video.last_overlay_sync = Some(std::time::Instant::now());
+                    if matches!(
+                        services::pip::detect_linux_pip_backend(),
+                        services::pip::LinuxPipBackend::Hyprland
+                            | services::pip::LinuxPipBackend::Sway
+                    ) {
+                        let pid = state.terminal_video.player_pid;
+                        let fa = terminal
+                            .size()
+                            .map(|s| ratatui::layout::Rect::new(0, 0, s.width, s.height))
+                            .unwrap_or_else(|_| ratatui::layout::Rect::new(0, 0, 160, 48));
+                        let handle = tokio::spawn(async move {
+                            let _ = services::pip::sync_gpu_overlay_window(
+                                pid, fa, desired_vp, false,
+                            )
+                            .await;
+                        });
+                        state.terminal_video.replace_overlay_sync(handle.abort_handle());
+                    }
+                }
+            }
 
             // Drain priority-sorted viewport cover requests emitted during this render pass
             // so every visible anime poster across all shelves/screens loads automatically!
@@ -2881,6 +3110,32 @@ async fn main() -> anyhow::Result<()> {
                         trigger_cover_download(req.anime, pool.clone(), tx.clone());
                     }
                 }
+            }
+        }
+
+        // Poll focused-episode 750ms debounced prefetch (single-flight, skips UltraSaver & offline)
+        maybe_spawn_episode_prefetch(&mut state, &cfg, &tx);
+
+        // Live host thermal/battery push every 4s into running mpv for the Resource/Thermal HUD
+        if state.now_playing.is_some() && last_thermal_push.elapsed() >= Duration::from_secs(4) {
+            last_thermal_push = std::time::Instant::now();
+            tokio::task::spawn_blocking(|| {
+                let snap = services::platform::sample_power_thermal();
+                let _ = services::ipc::send_host_thermal_snapshot(&snap);
+            });
+        }
+
+        // Terminal Video Box frame wakeup & clean EOF teardown
+        if state.terminal_video.active {
+            if state.terminal_video.slot.take_dirty() {
+                needs_redraw = true;
+            }
+            if !state.terminal_video.is_gpu_overlay && state.terminal_video.slot.has_ended() {
+                let _ = services::terminal_video::clear_kitty_video(terminal.backend_mut());
+                let _ = std::io::Write::flush(terminal.backend_mut());
+                state.terminal_video.reset();
+                state.needs_terminal_clear = true;
+                needs_redraw = true;
             }
         }
 
@@ -3077,6 +3332,165 @@ async fn handle_key(
         return;
     }
 
+    if state.is_download_modal_open {
+        handle_download_modal(key, state, pool, cfg, tx).await;
+        return;
+    }
+
+    // Terminal Video Right-Click Context Menu keyboard navigation
+    if let Some(menu) = state.terminal_video.context_menu.clone() {
+        let items = ui::terminal_video::terminal_video_menu_items(
+            state.terminal_video.paused,
+            state.terminal_video.layout,
+            state.terminal_video.is_gpu_overlay,
+        );
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                state.terminal_video.context_menu = None;
+                state.needs_terminal_clear = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(ref mut m) = state.terminal_video.context_menu {
+                    m.cursor = m.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(ref mut m) = state.terminal_video.context_menu {
+                    if !items.is_empty() && m.cursor + 1 < items.len() {
+                        m.cursor += 1;
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let act = items.get(menu.cursor).map(|(_, a)| *a);
+                state.terminal_video.context_menu = None;
+                if let Some(a) = act {
+                    apply_terminal_video_menu_action(a, state);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Focused In-Terminal Video Box playback & layout controls
+    if state.terminal_video.active && state.terminal_video.focused {
+        match key.code {
+            KeyCode::Esc => {
+                state.terminal_video.focused = false;
+                return;
+            }
+            KeyCode::Char(' ') => {
+                apply_terminal_video_menu_action(state::TerminalVideoMenuAction::TogglePlay, state);
+                return;
+            }
+            KeyCode::Left => {
+                if let Some(sock) = services::ipc::get_active_socket_path() {
+                    tokio::spawn(async move {
+                        let _ = services::remote::send_mpv_command(&sock, &["seek", "-5", "relative"]).await;
+                    });
+                }
+                return;
+            }
+            KeyCode::Right => {
+                if let Some(sock) = services::ipc::get_active_socket_path() {
+                    tokio::spawn(async move {
+                        let _ = services::remote::send_mpv_command(&sock, &["seek", "5", "relative"]).await;
+                    });
+                }
+                return;
+            }
+            KeyCode::Up => {
+                if let Some(sock) = services::ipc::get_active_socket_path() {
+                    tokio::spawn(async move {
+                        let _ = services::remote::send_mpv_command(&sock, &["add", "volume", "5"]).await;
+                    });
+                }
+                return;
+            }
+            KeyCode::Down => {
+                if let Some(sock) = services::ipc::get_active_socket_path() {
+                    tokio::spawn(async move {
+                        let _ = services::remote::send_mpv_command(&sock, &["add", "volume", "-5"]).await;
+                    });
+                }
+                return;
+            }
+            KeyCode::Char('m') => {
+                if let Some(sock) = services::ipc::get_active_socket_path() {
+                    tokio::spawn(async move {
+                        let _ = services::remote::send_mpv_command(&sock, &["cycle", "mute"]).await;
+                    });
+                }
+                return;
+            }
+            KeyCode::Char('l') => {
+                let mut next = state.terminal_video.layout.next();
+                if state.terminal_video.is_gpu_overlay
+                    && next == state::TerminalVideoLayout::Floating
+                {
+                    next = state::TerminalVideoLayout::SplitRight;
+                }
+                apply_terminal_video_menu_action(
+                    state::TerminalVideoMenuAction::SetLayout(next),
+                    state,
+                );
+                return;
+            }
+            KeyCode::Char('[') | KeyCode::Char('-') | KeyCode::Char('<') => {
+                if state.terminal_video.layout.is_split() || state.terminal_video.is_gpu_overlay {
+                    state.terminal_video.split_pct =
+                        state.terminal_video.split_pct.saturating_sub(4).max(24);
+                } else {
+                    state.terminal_video.custom_size = None;
+                    state.terminal_video.width_pct =
+                        state.terminal_video.width_pct.saturating_sub(6).max(28);
+                }
+                state.needs_terminal_clear = true;
+                return;
+            }
+            KeyCode::Char(']') | KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char('>') => {
+                if state.terminal_video.layout.is_split() || state.terminal_video.is_gpu_overlay {
+                    state.terminal_video.split_pct =
+                        (state.terminal_video.split_pct + 4).min(78);
+                } else {
+                    state.terminal_video.custom_size = None;
+                    state.terminal_video.width_pct =
+                        (state.terminal_video.width_pct + 6).min(94);
+                }
+                state.needs_terminal_clear = true;
+                return;
+            }
+            KeyCode::Char('x') | KeyCode::Char('q') => {
+                apply_terminal_video_menu_action(state::TerminalVideoMenuAction::Close, state);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Even when browsing Solus on the left pane, `[` and `]` extend/shrink the active split partition
+    if state.terminal_video.active
+        && matches!(state.screen, Screen::Home | Screen::Detail)
+        && !state.queue_save_mode
+        && state.playlist_transfer_mode.is_none()
+    {
+        match key.code {
+            KeyCode::Char('[') => {
+                state.terminal_video.split_pct =
+                    state.terminal_video.split_pct.saturating_sub(4).max(24);
+                state.needs_terminal_clear = true;
+                return;
+            }
+            KeyCode::Char(']') => {
+                state.terminal_video.split_pct = (state.terminal_video.split_pct + 4).min(78);
+                state.needs_terminal_clear = true;
+                return;
+            }
+            _ => {}
+        }
+    }
+
     // Keyboard parity: `.` opens the context menu for the currently focused item
     if key.code == KeyCode::Char('.')
         && !state.is_loading
@@ -3165,11 +3579,34 @@ async fn handle_update_modal(
     state: &mut AppState,
     tx: &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
-    // 2-Tab & Scroll controls work across Available / PostUpdateWelcome / RestartRequired
+    // 2-Tab, Gallery Slide & Scroll controls work across Available / PostUpdateWelcome / RestartRequired
     match key.code {
-        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l') => {
+        KeyCode::Tab | KeyCode::BackTab => {
             state.update_modal_tab = (state.update_modal_tab + 1) % 2;
             state.update_modal_scroll = 0;
+            state.needs_terminal_clear = true;
+            return;
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            if state.update_modal_tab == 0 {
+                state.update_modal_slide = (state.update_modal_slide + ui::update_modal::UPDATE_MODAL_SLIDE_COUNT - 1)
+                    % ui::update_modal::UPDATE_MODAL_SLIDE_COUNT;
+            } else {
+                state.update_modal_tab = 0;
+                state.update_modal_scroll = 0;
+            }
+            state.needs_terminal_clear = true;
+            return;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            if state.update_modal_tab == 0 {
+                state.update_modal_slide = (state.update_modal_slide + 1)
+                    % ui::update_modal::UPDATE_MODAL_SLIDE_COUNT;
+            } else {
+                state.update_modal_tab = 0;
+                state.update_modal_scroll = 0;
+            }
+            state.needs_terminal_clear = true;
             return;
         }
         KeyCode::Char('1') => {
@@ -3631,6 +4068,282 @@ async fn handle_mouse(
         }
     }
 
+    // 0.5. Active 2-Tab Download Manager & Offline Library modal captures mouse globally
+    if state.is_download_modal_open {
+        let pos = ratatui::layout::Position { x: mouse.column, y: mouse.row };
+        match mouse.kind {
+            event::MouseEventKind::ScrollUp if state.download_modal_tab == 1 => {
+                state.download_library_cursor = state.download_library_cursor.saturating_sub(1);
+                return true;
+            }
+            event::MouseEventKind::ScrollDown if state.download_modal_tab == 1 => {
+                let n = state.offline_library_present().len();
+                if n > 0 {
+                    state.download_library_cursor = (state.download_library_cursor + 1).min(n - 1);
+                }
+                return true;
+            }
+            event::MouseEventKind::Down(event::MouseButton::Right) => {
+                state.is_download_modal_open = false;
+                state.needs_terminal_clear = true;
+                return true;
+            }
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                if let Some(modal_rect) = state.download_modal_rect {
+                    if !modal_rect.contains(pos) {
+                        state.is_download_modal_open = false;
+                        state.needs_terminal_clear = true;
+                        return true;
+                    }
+                }
+                if let Some((_, hit)) = state.download_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied() {
+                    match hit {
+                        state::DownloadHit::Tab(t) => {
+                            state.download_modal_tab = t % 2;
+                        }
+                        state::DownloadHit::Row(idx) => {
+                            if state.download_modal_cursor == idx {
+                                handle_download_modal(event::KeyEvent::from(KeyCode::Right), state, pool, cfg, tx).await;
+                            } else {
+                                state.download_modal_cursor = idx;
+                            }
+                        }
+                        state::DownloadHit::StartDownload => {
+                            state.download_modal_cursor = 5;
+                            handle_download_modal(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
+                        }
+                        state::DownloadHit::ClearQueue => {
+                            handle_download_modal(event::KeyEvent::from(KeyCode::Char('c')), state, pool, cfg, tx).await;
+                        }
+                        state::DownloadHit::CancelActive => {
+                            handle_download_modal(event::KeyEvent::from(KeyCode::Char('x')), state, pool, cfg, tx).await;
+                        }
+                        state::DownloadHit::LibraryItem(idx) => {
+                            let key_id = format!("dl_lib:{idx}");
+                            let now = std::time::Instant::now();
+                            let is_double = state
+                                .last_click_target
+                                .as_ref()
+                                .is_some_and(|(k, t)| *k == key_id && now.duration_since(*t) < std::time::Duration::from_millis(450));
+                            state.last_click_target = Some((key_id, now));
+                            if state.download_library_cursor == idx && is_double {
+                                handle_download_modal(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
+                            } else {
+                                state.download_library_cursor = idx;
+                            }
+                        }
+                        state::DownloadHit::Close => {
+                            state.is_download_modal_open = false;
+                            state.needs_terminal_clear = true;
+                        }
+                    }
+                    return true;
+                }
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    // 0.7. Active In-Terminal Video Box captures clicks inside its pane
+    if state.terminal_video.active {
+        let pos = ratatui::layout::Position { x: mouse.column, y: mouse.row };
+        let (tw, th) = state.last_terminal_size;
+        let frame_area = ratatui::layout::Rect::new(0, 0, tw.max(1), th.max(1));
+
+        // 1. Right-click Context Menu for Terminal Video Box / GPU Split Overlay
+        if let Some(menu) = state.terminal_video.context_menu.clone() {
+            match mouse.kind {
+                event::MouseEventKind::Down(event::MouseButton::Left) => {
+                    let chosen = menu
+                        .hitboxes
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .map(|(_, a)| *a);
+                    state.terminal_video.context_menu = None;
+                    if let Some(act) = chosen {
+                        apply_terminal_video_menu_action(act, state);
+                    } else {
+                        state.needs_terminal_clear = true;
+                    }
+                    return true;
+                }
+                event::MouseEventKind::Down(event::MouseButton::Right) => {
+                    state.terminal_video.context_menu = None;
+                    state.needs_terminal_clear = true;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        let inside_box = state
+            .terminal_video
+            .box_rect
+            .is_some_and(|r| r.contains(pos));
+        let hit_match = state
+            .terminal_video
+            .hitboxes
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pos))
+            .copied();
+
+        match mouse.kind {
+            event::MouseEventKind::Up(event::MouseButton::Left) => {
+                if state.terminal_video.dragging_divider
+                    || state.terminal_video.dragging_move.is_some()
+                    || state.terminal_video.dragging_resize
+                {
+                    state.terminal_video.dragging_divider = false;
+                    state.terminal_video.dragging_move = None;
+                    state.terminal_video.dragging_resize = false;
+                    state.needs_terminal_clear = true;
+                    return true;
+                }
+            }
+            event::MouseEventKind::Drag(event::MouseButton::Left) => {
+                if state.terminal_video.dragging_divider {
+                    let eff_layout = if state.terminal_video.layout
+                        == state::TerminalVideoLayout::SplitRight
+                        && frame_area.width < 60
+                    {
+                        state::TerminalVideoLayout::SplitBottom
+                    } else {
+                        state.terminal_video.layout
+                    };
+                    match eff_layout {
+                        state::TerminalVideoLayout::SplitRight => {
+                            let right_w = frame_area.right().saturating_sub(mouse.column);
+                            let pct = ((right_w as u32 * 100) / frame_area.width.max(1) as u32)
+                                .clamp(24, 78) as u16;
+                            state.terminal_video.split_pct = pct;
+                        }
+                        state::TerminalVideoLayout::SplitBottom => {
+                            let bot_h = frame_area.bottom().saturating_sub(mouse.row);
+                            let pct = ((bot_h as u32 * 100) / frame_area.height.max(1) as u32)
+                                .clamp(24, 78) as u16;
+                            state.terminal_video.split_pct = pct;
+                        }
+                        state::TerminalVideoLayout::Floating => {}
+                    }
+                    return true;
+                }
+                if let Some((gx, gy)) = state.terminal_video.dragging_move {
+                    let nx = mouse.column.saturating_sub(gx);
+                    let ny = mouse.row.saturating_sub(gy);
+                    state.terminal_video.anchor_pos = Some((nx, ny));
+                    return true;
+                }
+                if state.terminal_video.dragging_resize {
+                    if let Some(br) = state.terminal_video.box_rect {
+                        let new_w = mouse
+                            .column
+                            .saturating_sub(br.x)
+                            .saturating_add(1)
+                            .clamp(32, frame_area.width.saturating_sub(2).max(32));
+                        let new_h = mouse
+                            .row
+                            .saturating_sub(br.y)
+                            .saturating_add(1)
+                            .clamp(10, frame_area.height.saturating_sub(2).max(10));
+                        state.terminal_video.anchor_pos = Some((br.x, br.y));
+                        state.terminal_video.custom_size = Some((new_w, new_h));
+                        return true;
+                    }
+                }
+            }
+            event::MouseEventKind::Down(event::MouseButton::Right) => {
+                if inside_box
+                    || matches!(hit_match, Some((_, state::TerminalVideoHit::DividerDrag)))
+                {
+                    state.terminal_video.focused = true;
+                    state.terminal_video.context_menu = Some(state::TerminalVideoContextMenu {
+                        x: mouse.column,
+                        y: mouse.row,
+                        cursor: 0,
+                        hitboxes: Vec::new(),
+                    });
+                    return true;
+                }
+                state.terminal_video.focused = false;
+            }
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                if let Some((_, hit)) = hit_match {
+                    state.terminal_video.focused = true;
+                    match hit {
+                        state::TerminalVideoHit::DividerDrag => {
+                            state.terminal_video.dragging_divider = true;
+                        }
+                        state::TerminalVideoHit::TitleDrag => {
+                            if let Some(br) = state.terminal_video.box_rect {
+                                state.terminal_video.anchor_pos = Some((br.x, br.y));
+                                state.terminal_video.dragging_move = Some((
+                                    mouse.column.saturating_sub(br.x),
+                                    mouse.row.saturating_sub(br.y),
+                                ));
+                            }
+                        }
+                        state::TerminalVideoHit::ResizeCorner => {
+                            if let Some(br) = state.terminal_video.box_rect {
+                                state.terminal_video.anchor_pos = Some((br.x, br.y));
+                                state.terminal_video.dragging_resize = true;
+                            }
+                        }
+                        state::TerminalVideoHit::BoxBody => {}
+                        state::TerminalVideoHit::TogglePlay => {
+                            apply_terminal_video_menu_action(
+                                state::TerminalVideoMenuAction::TogglePlay,
+                                state,
+                            );
+                        }
+                        state::TerminalVideoHit::ScrubBar(rect) => {
+                            let dur = state.live_playback.last_duration;
+                            if dur > 1.0 && rect.width > 0 {
+                                let rel = mouse.column.saturating_sub(rect.x) as f64
+                                    / rect.width as f64;
+                                let target = (rel.clamp(0.0, 1.0) * dur).clamp(0.0, dur);
+                                state.live_playback.last_time_pos = target;
+                                if let Some(sock) = services::ipc::get_active_socket_path() {
+                                    let ts = format!("{target:.1}");
+                                    tokio::spawn(async move {
+                                        let _ = services::remote::send_mpv_command(
+                                            &sock,
+                                            &["seek", &ts, "absolute"],
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                        }
+                        state::TerminalVideoHit::ToggleLayout => {
+                            let mut next = state.terminal_video.layout.next();
+                            if state.terminal_video.is_gpu_overlay
+                                && next == state::TerminalVideoLayout::Floating
+                            {
+                                next = state::TerminalVideoLayout::SplitRight;
+                            }
+                            apply_terminal_video_menu_action(
+                                state::TerminalVideoMenuAction::SetLayout(next),
+                                state,
+                            );
+                        }
+                        state::TerminalVideoHit::Close => {
+                            apply_terminal_video_menu_action(
+                                state::TerminalVideoMenuAction::Close,
+                                state,
+                            );
+                        }
+                    }
+                    return true;
+                } else if state.terminal_video.focused {
+                    state.terminal_video.focused = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Right-click on an item opens its context menu; on empty space dismisses popovers/overlays
     // or navigates back on sub-screens — NEVER exits Solus from Home!
     if matches!(mouse.kind, event::MouseEventKind::Down(event::MouseButton::Right)) {
@@ -3954,6 +4667,12 @@ async fn handle_mouse(
                                 state::HomeTopHit::Settings => {
                                     state.open_settings();
                                 }
+                                state::HomeTopHit::Notes => {
+                                    state.open_post_update_welcome(
+                                        services::updater::current_display_version_label(),
+                                        services::updater::default_current_release_notes(),
+                                    );
+                                }
                                 state::HomeTopHit::Help => {
                                     state.open_help();
                                 }
@@ -4195,28 +4914,6 @@ async fn handle_mouse(
                 }
                 Screen::Detail => {
                     let pos = ratatui::layout::Position { x: mx, y: my };
-                    if state.is_download_modal_open {
-                        if let Some((_, hit)) = state.download_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied() {
-                            match hit {
-                                state::DownloadHit::Row(idx) => {
-                                    if state.download_modal_cursor == idx {
-                                        handle_download_modal(event::KeyEvent::from(KeyCode::Right), state, pool, cfg, tx).await;
-                                    } else {
-                                        state.download_modal_cursor = idx;
-                                    }
-                                }
-                                state::DownloadHit::StartDownload => {
-                                    state.download_modal_cursor = 5;
-                                    handle_download_modal(event::KeyEvent::from(KeyCode::Enter), state, pool, cfg, tx).await;
-                                }
-                                state::DownloadHit::Close => {
-                                    state.is_download_modal_open = false;
-                                }
-                            }
-                            return true;
-                        }
-                        return false;
-                    }
                     // Synopsis Popup (`[i]`): clicking outside dismisses cleanly
                     if state.synopsis_modal_open {
                         let modal = ui::detail::synopsis_modal_rect(term_area);
@@ -4282,6 +4979,12 @@ async fn handle_mouse(
                                     open_detail_from_anime(state, rel, pool, tx).await;
                                 }
                             }
+                            state::DetailHit::NotesBtn => {
+                                state.open_post_update_welcome(
+                                    services::updater::current_display_version_label(),
+                                    services::updater::default_current_release_notes(),
+                                );
+                            }
                             state::DetailHit::HelpBtn => {
                                 state.open_help();
                             }
@@ -4294,10 +4997,15 @@ async fn handle_mouse(
                     false
                 }
                 Screen::PlaybackOptions => {
-                    let layout = ui::play_options::compute_layout(term_area);
+                    let layout = ui::play_options::compute_layout_for(
+                        term_area,
+                        state.modal_proportion,
+                        state.is_sprout_mode(),
+                    );
                     let pos = ratatui::layout::Position { x: mx, y: my };
                     if !layout.modal_rect.contains(pos) {
                         state.go_back();
+                        state.needs_terminal_clear = true;
                         return true;
                     }
                     if layout.player_chip_rect.contains(pos) {
@@ -4513,6 +5221,17 @@ async fn handle_mouse(
                         state.settings_dropdown = None;
                         return true;
                     }
+                    let modal_rect = state::modal_rect_for(
+                        term_area,
+                        &Screen::Settings,
+                        state.modal_proportion,
+                        state.is_sprout_mode(),
+                    );
+                    if !modal_rect.contains(pos) {
+                        state.go_back();
+                        state.needs_terminal_clear = true;
+                        return true;
+                    }
                     false
                 }
                 Screen::Calendar => {
@@ -4573,11 +5292,37 @@ async fn handle_mouse(
                         if rect_opt.is_some_and(|r| r.contains(pos)) {
                             state.update_modal_tab = idx;
                             state.update_modal_scroll = 0;
+                            state.needs_terminal_clear = true;
+                            return true;
+                        }
+                    }
+                    for (idx, rect_opt) in state.update_modal_preview_hitboxes.iter().enumerate() {
+                        if rect_opt.is_some_and(|r| r.contains(pos)) {
+                            let n = ui::update_modal::UPDATE_MODAL_SLIDE_COUNT;
+                            state.update_modal_slide = match idx {
+                                0 => (state.update_modal_slide + n - 1) % n,
+                                1 => 0,
+                                2 => 1,
+                                3 => 2,
+                                _ => (state.update_modal_slide + 1) % n,
+                            };
+                            state.needs_terminal_clear = true;
                             return true;
                         }
                     }
                     if state.update_modal_action_hitbox.is_some_and(|r| r.contains(pos)) {
                         handle_update_modal(event::KeyEvent::from(KeyCode::Enter), state, tx).await;
+                        return true;
+                    }
+                    let modal_rect = state::modal_rect_for(
+                        term_area,
+                        &Screen::UpdateModal,
+                        state.modal_proportion,
+                        state.is_sprout_mode(),
+                    );
+                    if !modal_rect.contains(pos) {
+                        state.go_back();
+                        state.needs_terminal_clear = true;
                         return true;
                     }
                     false
@@ -4588,6 +5333,36 @@ async fn handle_mouse(
                         state.login_hitboxes.iter().find(|(r, _)| r.contains(pos)).copied()
                     {
                         state.account_sync_tab = idx;
+                        return true;
+                    }
+                    let modal_rect = state::modal_rect_for(
+                        term_area,
+                        &Screen::AniListLogin,
+                        state.modal_proportion,
+                        state.is_sprout_mode(),
+                    );
+                    if !modal_rect.contains(pos) {
+                        state.go_back();
+                        state.needs_terminal_clear = true;
+                        return true;
+                    }
+                    false
+                }
+                Screen::CastModal
+                | Screen::RemoteModal
+                | Screen::QueueModal
+                | Screen::ProfileModal
+                | Screen::Setup => {
+                    let pos = ratatui::layout::Position { x: mx, y: my };
+                    let modal_rect = state::modal_rect_for(
+                        term_area,
+                        &state.screen,
+                        state.modal_proportion,
+                        state.is_sprout_mode(),
+                    );
+                    if !modal_rect.contains(pos) {
+                        state.go_back();
+                        state.needs_terminal_clear = true;
                         return true;
                     }
                     false
@@ -4887,6 +5662,9 @@ async fn handle_home(
             refresh_dependency_status(state);
             state.open_setup();
         }
+        KeyCode::Char('D') => {
+            open_download_manager(state, pool, cfg, false).await;
+        }
 
         // Open Bento Status & Tracker List Picker for the highlighted card from Home
         KeyCode::Char('+') => {
@@ -5147,7 +5925,88 @@ async fn open_episode_options_flow(
         default_player,
     );
     state.playback_options_purpose = purpose;
-    trigger_stream_detection(&anime, ep, use_dub, state.playback_request_generation, tx);
+    if let Some(cached) = state
+        .episode_prefetch
+        .get_fresh((anime.id, ep, use_dub), std::time::Instant::now())
+    {
+        let _ = tx
+            .send(AppMessage::StreamInfoDetected(
+                anime.id,
+                ep,
+                use_dub,
+                state.playback_request_generation,
+                cached,
+            ))
+            .await;
+    } else {
+        trigger_stream_detection(&anime, ep, use_dub, state.playback_request_generation, tx);
+    }
+}
+
+/// Quietly pre-resolve the focused episode's stream ladder once cursor focus settles on Detail >= 750ms.
+fn maybe_spawn_episode_prefetch(
+    state: &mut AppState,
+    cfg:   &config::Config,
+    tx:    &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    let overlay_blocking = state.screen != Screen::Detail
+        || state.is_download_modal_open
+        || state.is_batch_queue_modal_open
+        || state.synopsis_modal_open
+        || state.context_menu.is_some()
+        || state.mode_picker_open
+        || state.exit_confirm_open;
+
+    let is_dub = cfg.audio_mode == config::AudioMode::Dub;
+    let candidate = if !overlay_blocking {
+        state.selected_anime.as_ref().and_then(|anime| {
+            let ep = state.selected_episode?;
+            let max_aired = anime.aired_episodes();
+            if ep == 0 || (max_aired > 0 && ep > max_aired) {
+                return None;
+            }
+            Some((anime.id, ep, is_dub))
+        })
+    } else {
+        None
+    };
+
+    let is_offline = candidate
+        .map(|(_, ep, _)| state.offline_episodes.contains_key(&ep))
+        .unwrap_or(false);
+
+    let Some((anime_id, ep, dub)) = state.episode_prefetch.poll_due(
+        candidate,
+        std::time::Instant::now(),
+        state.network_mode,
+        state.now_playing.is_some(),
+        overlay_blocking,
+        is_offline,
+    ) else {
+        return;
+    };
+
+    let Some(anime) = state.selected_anime.as_ref().filter(|a| a.id == anime_id) else {
+        state.episode_prefetch.finish((anime_id, ep, dub), false, std::time::Instant::now());
+        return;
+    };
+    let identity = anime.search_identity();
+    let net_mode = state.network_mode;
+    let force_v4 = cfg.force_ipv4;
+    let tx_p = tx.clone();
+    tokio::spawn(async move {
+        let info = api::subtitles::fetch_stream_info_with_identity(
+            &identity,
+            ep,
+            dub,
+            force_v4,
+            net_mode.network_timeout_secs(),
+        )
+        .await;
+        let _ = tx_p
+            .send(AppMessage::EpisodePrefetchReady(anime_id, ep, dub, Some(info)))
+            .await;
+    });
 }
 
 fn trigger_stream_detection(
@@ -5163,12 +6022,23 @@ fn trigger_stream_detection(
     let force_v4 = current_force_ipv4();
     let tx = tx.clone();
     tokio::spawn(async move {
-        let info = api::subtitles::fetch_stream_info_with_identity(
+        let tx_partial = tx.clone();
+        let info = api::subtitles::fetch_stream_info_progressive(
             &identity,
             episode,
             is_dub,
             force_v4,
             net_mode.network_timeout_secs(),
+            move |partial_info, still_probing| {
+                let _ = tx_partial.try_send(AppMessage::StreamInfoPartial(
+                    anime_id,
+                    episode,
+                    is_dub,
+                    request_generation,
+                    partial_info,
+                    still_probing,
+                ));
+            },
         )
         .await;
         let _ = tx
@@ -5905,11 +6775,6 @@ async fn handle_detail(
     cfg:   &mut config::Config,
     tx:    &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
-    if state.is_download_modal_open {
-        handle_download_modal(key, state, pool, cfg, tx).await;
-        return;
-    }
-
     if state.is_batch_queue_modal_open {
         handle_batch_queue_modal(key, state, cfg, tx).await;
         return;
@@ -6073,24 +6938,9 @@ async fn handle_detail(
             begin_playback_flow(state, pool, cfg, true, tx).await;
         }
 
-        // Open 2-step offline download modal (jump straight to Step 2 Progress if already downloading!)
+        // Open 2-tab offline download manager & library
         KeyCode::Char('D') => {
-            state.is_download_modal_open = true;
-            if state.active_download.is_some() {
-                state.download_modal_step = state::DownloadModalStep::Progress;
-            } else {
-                state.download_modal_step = state::DownloadModalStep::Configure;
-                state.download_modal_cursor = 0;
-                state.download_modal_mode = 0;
-                state.download_range_input.clear();
-                state.download_dub = cfg.audio_mode == config::AudioMode::Dub;
-                state.download_sub_embed_mode = if state.download_dub {
-                    state::SubEmbedMode::Off
-                } else {
-                    state::SubEmbedMode::SoftMux
-                };
-                state.download_embed_subs = !state.download_dub;
-            }
+            open_download_manager(state, pool, cfg, true).await;
         }
 
         KeyCode::Char('Q') => {
@@ -6281,6 +7131,109 @@ async fn handle_detail(
     }
 }
 
+async fn open_download_manager(
+    state:       &mut AppState,
+    pool:        &sqlx::SqlitePool,
+    cfg:         &config::Config,
+    from_detail: bool,
+) {
+    state.offline_library = db::user::get_all_offline_episodes(pool).await.unwrap_or_default();
+    let present_n = state.offline_library_present().len();
+    if present_n == 0 {
+        state.download_library_cursor = 0;
+    } else {
+        state.download_library_cursor = state.download_library_cursor.min(present_n - 1);
+    }
+    state.is_download_modal_open = true;
+    state.needs_terminal_clear = true;
+
+    let has_jobs = state.active_download.is_some() || !state.download_queue.is_empty();
+    if has_jobs {
+        state.download_modal_tab = 0;
+        state.download_modal_step = state::DownloadModalStep::Progress;
+    } else if from_detail && state.selected_anime.is_some() {
+        state.download_modal_tab = 0;
+        state.download_modal_step = state::DownloadModalStep::Configure;
+        state.download_modal_cursor = 0;
+        state.download_modal_mode = 0;
+        state.download_range_input.clear();
+        state.download_dub = cfg.audio_mode == config::AudioMode::Dub;
+        state.download_sub_embed_mode = if state.download_dub {
+            state::SubEmbedMode::Off
+        } else {
+            state::SubEmbedMode::SoftMux
+        };
+        state.download_embed_subs = !state.download_dub;
+    } else {
+        // Opened globally without an anime detail context: open Offline Library directly!
+        state.download_modal_tab = 1;
+        state.download_modal_step = state::DownloadModalStep::Progress;
+    }
+}
+
+async fn play_offline_library_entry(
+    entry: db::user::OfflineLibraryEntry,
+    state: &mut AppState,
+    pool:  &sqlx::SqlitePool,
+    cfg:   &config::Config,
+    tx:    &tokio::sync::mpsc::Sender<AppMessage>,
+) {
+    if !std::path::Path::new(&entry.file_path).exists() {
+        state.show_toast("Offline file no longer exists on disk", unix_now());
+        return;
+    }
+    let anime = db::cache::get_anime(pool, entry.anime_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| db::cache::Anime {
+            id: entry.anime_id,
+            title_romaji: entry.anime_title.clone(),
+            title_english: Some(entry.anime_title.clone()),
+            ..Default::default()
+        });
+    let title = anime.display_title().to_string();
+    state.selected_anime = Some(anime.clone());
+    state.selected_episode = Some(entry.episode);
+    state.offline_episodes.insert(entry.episode, entry.file_path.clone());
+    state.is_download_modal_open = false;
+    state.needs_terminal_clear = true;
+
+    let opts = api::player::PlayOptions {
+        title: title.clone(),
+        episode: entry.episode,
+        quality: cfg.quality.as_str().to_string(),
+        dub: cfg.audio_mode == config::AudioMode::Dub,
+        player: cfg.player.as_str().to_string(),
+        sub_lang: None,
+        sub_url: None,
+        stream_url: Some(entry.file_path),
+        ipc_socket: None,
+        start_pos: None,
+        glsl_shaders: None,
+        sub_style: Some(cfg.subtitle_style.clone()),
+        loading_image: None,
+        sub_delay_ms: state.subtitle_delay_ms,
+        subtitles_disabled: false,
+        network_mode: state.network_mode,
+        force_ipv4: cfg.force_ipv4,
+        auto_fullscreen: cfg.auto_fullscreen,
+        auto_pip: cfg.auto_pip,
+        shader_mode: state.anime4k_mode,
+        performance_mode: cfg.performance_mode,
+        deband_mode: cfg.deband_mode,
+        motion_mode: cfg.motion_mode,
+        hwdec_mode: cfg.hwdec_mode,
+        is_sprout: state.is_sprout_mode(),
+        video_display_mode: cfg.video_display_mode,
+        referer: None,
+        audio_urls: Vec::new(),
+        has_demuxed_audio: false,
+        embedded_sub: api::subtitles::EmbeddedSubtitleKind::default(),
+    };
+    start_playback(state, opts, title, entry.episode, tx, pool, cfg).await;
+}
+
 async fn handle_download_modal(
     key:   event::KeyEvent,
     state: &mut AppState,
@@ -6288,17 +7241,96 @@ async fn handle_download_modal(
     cfg:   &config::Config,
     tx:    &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
-    if state.download_modal_step == state::DownloadModalStep::Progress {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-            state.is_download_modal_open = false;
-            state.show_toast("⬇ Download continuing safely in background", unix_now());
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        state.download_modal_tab = (state.download_modal_tab + 1) % 2;
+        return;
+    }
+
+    // ── Tab 2: Offline Library ────────────────────────────────────────────────
+    if state.download_modal_tab == 1 {
+        let entries: Vec<db::user::OfflineLibraryEntry> = state
+            .offline_library_present()
+            .into_iter()
+            .cloned()
+            .collect();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('D') => {
+                state.is_download_modal_open = false;
+                state.needs_terminal_clear = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.download_library_cursor = state.download_library_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !entries.is_empty() {
+                    state.download_library_cursor =
+                        (state.download_library_cursor + 1).min(entries.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = entries.get(state.download_library_cursor).cloned() {
+                    play_offline_library_entry(entry, state, pool, cfg, tx).await;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(entry) = entries.get(state.download_library_cursor).cloned() {
+                    let _ = std::fs::remove_file(&entry.file_path);
+                    let _ = db::user::delete_offline_episode(pool, entry.anime_id, entry.episode).await;
+                    if state.selected_anime.as_ref().is_some_and(|a| a.id == entry.anime_id) {
+                        state.offline_episodes.remove(&entry.episode);
+                    }
+                    state.offline_library.retain(|e| !(e.anime_id == entry.anime_id && e.episode == entry.episode));
+                    let rem = state.offline_library_present().len();
+                    if rem == 0 {
+                        state.download_library_cursor = 0;
+                    } else {
+                        state.download_library_cursor = state.download_library_cursor.min(rem - 1);
+                    }
+                    state.show_toast(
+                        format!("Deleted {} Ep {:02} from offline vault", entry.anime_title, entry.episode),
+                        unix_now(),
+                    );
+                }
+            }
+            _ => {}
         }
         return;
     }
 
+    // ── Tab 1: Progress & Pending Queue ───────────────────────────────────────
+    if state.download_modal_step == state::DownloadModalStep::Progress
+        || state.selected_anime.is_none()
+    {
+        match key.code {
+            KeyCode::Char('c') if !state.download_queue.is_empty() => {
+                let n = state.download_queue.len();
+                state.download_queue.clear();
+                state.download_batch_total = state.download_batch_done + usize::from(state.active_download.is_some());
+                state.show_toast(format!("Cleared {n} queued download(s)"), unix_now());
+            }
+            KeyCode::Char('x') if state.active_download.is_some() => {
+                services::downloader::cancel_active_download();
+                state.active_download = None;
+                state.show_toast("Cancelled active download", unix_now());
+                pump_download_queue(state, pool, cfg, tx);
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('D') => {
+                state.is_download_modal_open = false;
+                state.needs_terminal_clear = true;
+                if state.active_download.is_some() || !state.download_queue.is_empty() {
+                    state.show_toast("⬇ Download continuing safely in background", unix_now());
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // ── Tab 1: Configure Step ─────────────────────────────────────────────────
     match key.code {
         KeyCode::Esc => {
             state.is_download_modal_open = false;
+            state.needs_terminal_clear = true;
         }
         KeyCode::Char('j') | KeyCode::Down => {
             state.download_modal_cursor = (state.download_modal_cursor + 1).min(5);
@@ -6327,7 +7359,7 @@ async fn handle_download_modal(
                 _ => {}
             }
         }
-        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+        KeyCode::Right | KeyCode::Char('l') => {
             match state.download_modal_cursor {
                 0 => state.download_modal_mode = (state.download_modal_mode + 1) % 3,
                 1 => state.download_quality_idx = (state.download_quality_idx + 1) % 4,
@@ -6378,8 +7410,27 @@ async fn handle_download_modal(
                     _ => None,
                 };
                 let embed_mode = state.download_sub_embed_mode;
-                state.download_batch_total = episodes.len();
-                state.download_batch_done = 0;
+                let ext = state.download_container.ext().to_string();
+                let use_dub = state.download_dub;
+                let added = episodes.len();
+                for ep in episodes {
+                    if !state.download_queue.iter().any(|q| q.anime.id == anime.id && q.episode == ep) {
+                        state.download_queue.push_back(state::QueuedDownloadItem {
+                            anime: anime.clone(),
+                            episode: ep,
+                            target_height,
+                            embed_mode,
+                            use_dub,
+                            container_ext: ext.clone(),
+                        });
+                    }
+                }
+                if state.active_download.is_none() {
+                    state.download_batch_done = 0;
+                    state.download_batch_total = state.download_queue.len();
+                } else {
+                    state.download_batch_total = state.download_batch_total.saturating_add(added);
+                }
                 state.download_modal_step = state::DownloadModalStep::Progress;
                 let sub_summary = if embed_mode == state::SubEmbedMode::Off {
                     "No Subs".to_string()
@@ -6387,176 +7438,180 @@ async fn handle_download_modal(
                     format!("English · {}", embed_mode.label())
                 };
                 state.show_toast(
-                    format!("󰇚 Queued {} ep(s) · {} · {}", episodes.len(), state.download_container.ext().to_uppercase(), sub_summary),
+                    format!("󰇚 Queued {} ep(s) · {} · {}", added, ext.to_uppercase(), sub_summary),
                     unix_now(),
                 );
-                queue_episodes_for_download(
-                    anime,
-                    episodes,
-                    target_height,
-                    embed_mode,
-                    state.download_dub,
-                    state.download_container.ext().to_string(),
-                    state.network_mode,
-                    cfg.force_ipv4,
-                    pool.clone(),
-                    tx.clone(),
-                );
+                pump_download_queue(state, pool, cfg, tx);
             }
         }
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn queue_episodes_for_download(
-    anime: db::cache::Anime,
-    episodes: Vec<u32>,
-    target_height: Option<u32>,
-    embed_mode: state::SubEmbedMode,
-    use_dub: bool,
-    container_ext: String,
-    network_mode: config::NetworkMode,
-    force_ipv4: bool,
-    pool: sqlx::SqlitePool,
-    tx: tokio::sync::mpsc::Sender<AppMessage>,
+/// Start the next queued episode download if no active download is currently running.
+fn pump_download_queue(
+    state: &mut AppState,
+    pool:  &sqlx::SqlitePool,
+    cfg:   &config::Config,
+    tx:    &tokio::sync::mpsc::Sender<AppMessage>,
 ) {
-    tokio::spawn(async move {
-        let anime_title = anime.display_title().to_string();
-        let query = anime.playback_query();
-        let wants_sub = embed_mode != state::SubEmbedMode::Off;
-        let concurrent_fragments: u8 = match network_mode {
-            config::NetworkMode::Normal => 16,
-            config::NetworkMode::CongestedWifi => 6,
-            config::NetworkMode::UltraSaver => 4,
+    if state.active_download.is_some() {
+        return;
+    }
+    let Some(item) = state.download_queue.pop_front() else {
+        return;
+    };
+    let cancel_gen = services::downloader::current_cancel_gen();
+    let network_mode = state.network_mode;
+    let force_ipv4 = cfg.force_ipv4;
+    let cfg_frags = cfg.download_concurrent_fragments.clamp(2, 16);
+    let concurrent_fragments: u8 = match network_mode {
+        config::NetworkMode::Normal => cfg_frags,
+        config::NetworkMode::CongestedWifi => cfg_frags.min(6),
+        config::NetworkMode::UltraSaver => cfg_frags.min(4),
+    };
+    let rate_limit = cfg.download_rate_limit.clone();
+    let vault_dir_override = cfg.download_dir_override.clone();
+    let pool_clone = pool.clone();
+    let tx_clone = tx.clone();
+
+    let wants_sub = item.embed_mode != state::SubEmbedMode::Off;
+    let needs_processing = wants_sub
+        && matches!(item.embed_mode, state::SubEmbedMode::SoftMux | state::SubEmbedMode::BurnIn);
+    let sub_summary = if !wants_sub {
+        "No Subtitles".to_string()
+    } else {
+        let m = match item.embed_mode {
+            state::SubEmbedMode::SoftMux => "Soft-Mux",
+            state::SubEmbedMode::BurnIn => "Burn-In",
+            state::SubEmbedMode::Sidecar => "Sidecar",
+            state::SubEmbedMode::Off => "Off",
         };
-        let needs_processing = wants_sub
-            && matches!(embed_mode, state::SubEmbedMode::SoftMux | state::SubEmbedMode::BurnIn);
-        let sub_summary = if !wants_sub {
-            "No Subtitles".to_string()
+        format!("English · {m}")
+    };
+
+    state.active_download = Some(state::ActiveDownloadState {
+        anime_id: item.anime.id,
+        episode: item.episode,
+        stage: state::DownloadStage::Resolving,
+        dl_pct: 0.0,
+        dl_detail: format!("Resolving Ep {} stream…", item.episode),
+        proc_pct: 0.0,
+        proc_detail: if needs_processing {
+            "Waiting for download…".to_string()
         } else {
-            let m = match embed_mode {
-                state::SubEmbedMode::SoftMux => "Soft-Mux",
-                state::SubEmbedMode::BurnIn => "Burn-In",
-                state::SubEmbedMode::Sidecar => "Sidecar",
-                state::SubEmbedMode::Off => "Off",
-            };
-            format!("English · {m}")
+            "Direct download".to_string()
+        },
+        needs_processing,
+        sub_summary,
+    });
+
+    tokio::spawn(async move {
+        let anime_title = item.anime.display_title().to_string();
+        let query = item.anime.playback_query();
+        let stream_info = api::subtitles::fetch_stream_info_with_network(
+            item.anime.id,
+            item.anime.mal_id,
+            &query,
+            item.episode,
+            item.use_dub,
+            force_ipv4,
+            network_mode.network_timeout_secs(),
+        )
+        .await;
+
+        if services::downloader::current_cancel_gen() != cancel_gen {
+            return;
+        }
+
+        let chosen_provider = if wants_sub {
+            stream_info
+                .providers
+                .iter()
+                .find(|p| {
+                    !p.embedded_sub.has_baked_english()
+                        && (!p.qualities.is_empty()
+                            || p.master_url.as_deref().is_some_and(|u| !u.is_empty()))
+                })
+                .or_else(|| stream_info.providers.first())
+        } else {
+            stream_info.providers.first()
         };
-        let mut tasks = Vec::new();
 
-        for ep in episodes {
-            let _ = tx
-                .send(AppMessage::DownloadProgress(state::ActiveDownloadState {
-                    anime_id: anime.id,
-                    episode: ep,
-                    stage: state::DownloadStage::Resolving,
-                    dl_pct: 0.0,
-                    dl_detail: format!("Resolving Ep {ep} stream…"),
-                    proc_pct: 0.0,
-                    proc_detail: if needs_processing {
-                        "Waiting for download…".to_string()
-                    } else {
-                        "Direct download".to_string()
-                    },
-                    needs_processing,
-                    sub_summary: sub_summary.clone(),
-                }))
-                .await;
-            let stream_info = api::subtitles::fetch_stream_info_with_network(
-                anime.id,
-                anime.mal_id,
-                &query,
-                ep,
-                use_dub,
-                force_ipv4,
-                network_mode.network_timeout_secs(),
-            )
-            .await;
-
-            // Prioritize a Clean (non-hardsub) provider whenever embedding/burning English subs
-            let chosen_provider = if wants_sub {
-                stream_info
-                    .providers
+        let pick_quality_url = |quals: &[api::subtitles::QualityOption], master: Option<&String>| -> Option<String> {
+            if let Some(target_h) = item.target_height {
+                if let Some(exact) = quals
                     .iter()
-                    .find(|p| {
-                        !p.embedded_sub.has_baked_english()
-                            && (!p.qualities.is_empty()
-                                || p.master_url.as_deref().is_some_and(|u| !u.is_empty()))
-                    })
-                    .or_else(|| stream_info.providers.first())
-            } else {
-                stream_info.providers.first()
-            };
-
-            let pick_quality_url = |quals: &[api::subtitles::QualityOption], master: Option<&String>| -> Option<String> {
-                if let Some(target_h) = target_height {
-                    if let Some(exact) = quals
-                        .iter()
-                        .find(|q| !q.url.is_empty() && q.label.contains(&format!("{target_h}p")))
-                    {
-                        return Some(exact.url.clone());
-                    }
+                    .find(|q| !q.url.is_empty() && q.label.contains(&format!("{target_h}p")))
+                {
+                    return Some(exact.url.clone());
                 }
-                quals
-                    .iter()
-                    .find(|q| !q.url.is_empty())
-                    .map(|q| q.url.clone())
-                    .or_else(|| master.filter(|u| !u.is_empty()).cloned())
-            };
-
-            let (stream_url, referer, provider_subs) = if let Some(prov) = chosen_provider {
-                let url = pick_quality_url(&prov.qualities, prov.master_url.as_ref())
-                    .or_else(|| pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref()));
-                (url, prov.referer.clone(), prov.subtitles.clone())
-            } else {
-                let url = pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref());
-                (url, None, Vec::new())
-            };
-
-            if let Some(s_url) = stream_url {
-                let is_eng = |s: &api::subtitles::SubtitleOption| -> bool {
-                    !s.url.is_empty()
-                        && !s.is_none()
-                        && api::subtitles::iso639_2_for_lang(
-                            if !s.code.is_empty() { &s.code } else { &s.name },
-                        ) == "eng"
-                };
-
-                let chosen_en = if !wants_sub {
-                    None
-                } else {
-                    provider_subs
-                        .iter()
-                        .find(|s| s.is_stream_native() && is_eng(s))
-                        .or_else(|| stream_info.subtitles.iter().find(|s| s.is_stream_native() && is_eng(s)))
-                        .or_else(|| provider_subs.iter().chain(stream_info.subtitles.iter()).find(|s| is_eng(s)))
-                };
-                let (sub_url, sub_mirror_urls) = match chosen_en {
-                    Some(en) => (Some(en.url.clone()), en.mirror_urls.clone()),
-                    None => (None, Vec::new()),
-                };
-
-                tasks.push(services::downloader::DownloadTask {
-                    anime_id: anime.id,
-                    anime_title: anime_title.clone(),
-                    episode: ep,
-                    stream_url: s_url,
-                    referer,
-                    sub_url,
-                    sub_mirror_urls,
-                    embed_mode,
-                    use_dub,
-                    force_ipv4,
-                    container_ext: container_ext.clone(),
-                    concurrent_fragments,
-                });
             }
-        }
+            quals
+                .iter()
+                .find(|q| !q.url.is_empty())
+                .map(|q| q.url.clone())
+                .or_else(|| master.filter(|u| !u.is_empty()).cloned())
+        };
 
-        if !tasks.is_empty() {
-            services::downloader::spawn_batch_downloader(tasks, pool, tx);
-        }
+        let (stream_url, referer, provider_subs) = if let Some(prov) = chosen_provider {
+            let url = pick_quality_url(&prov.qualities, prov.master_url.as_ref())
+                .or_else(|| pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref()));
+            (url, prov.referer.clone(), prov.subtitles.clone())
+        } else {
+            let url = pick_quality_url(&stream_info.qualities, stream_info.master_url.as_ref());
+            (url, None, Vec::new())
+        };
+
+        let Some(s_url) = stream_url else {
+            let _ = tx_clone
+                .send(AppMessage::DownloadFailed(
+                    item.anime.id,
+                    item.episode,
+                    "No playable stream URL resolved".to_string(),
+                ))
+                .await;
+            return;
+        };
+
+        let is_eng = |s: &api::subtitles::SubtitleOption| -> bool {
+            !s.url.is_empty()
+                && !s.is_none()
+                && api::subtitles::iso639_2_for_lang(
+                    if !s.code.is_empty() { &s.code } else { &s.name },
+                ) == "eng"
+        };
+        let chosen_en = if !wants_sub {
+            None
+        } else {
+            provider_subs
+                .iter()
+                .find(|s| s.is_stream_native() && is_eng(s))
+                .or_else(|| stream_info.subtitles.iter().find(|s| s.is_stream_native() && is_eng(s)))
+                .or_else(|| provider_subs.iter().chain(stream_info.subtitles.iter()).find(|s| is_eng(s)))
+        };
+        let (sub_url, sub_mirror_urls) = match chosen_en {
+            Some(en) => (Some(en.url.clone()), en.mirror_urls.clone()),
+            None => (None, Vec::new()),
+        };
+
+        let task = services::downloader::DownloadTask {
+            anime_id: item.anime.id,
+            anime_title,
+            episode: item.episode,
+            stream_url: s_url,
+            referer,
+            sub_url,
+            sub_mirror_urls,
+            embed_mode: item.embed_mode,
+            use_dub: item.use_dub,
+            force_ipv4,
+            container_ext: item.container_ext,
+            concurrent_fragments,
+            rate_limit,
+            vault_dir_override,
+        };
+        services::downloader::download_single_episode_public(task, cancel_gen, pool_clone, tx_clone).await;
     });
 }
 
@@ -7031,6 +8086,9 @@ async fn handle_playback_options(
                             performance_mode: cfg.performance_mode,
                             deband_mode: cfg.deband_mode,
                             motion_mode: cfg.motion_mode,
+                            hwdec_mode: cfg.hwdec_mode,
+                            is_sprout: state.is_sprout_mode(),
+                            video_display_mode: cfg.video_display_mode,
                             embedded_sub: chosen_prov
                                 .as_ref()
                                 .map(|p| p.embedded_sub)
@@ -7319,6 +8377,49 @@ async fn apply_settings_dropdown_choice(
             let _ = cfg.save();
             state.show_toast(format!("◈ Home Display Rows: {}", next.label()), unix_now());
         }
+        ModalProportion => {
+            let next = config::ModalProportion::from_idx(opt_idx);
+            cfg.modal_proportion = next;
+            state.modal_proportion = next;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Popup & Studio Size: {}", next.label()), unix_now());
+        }
+        ThumbnailStyle => {
+            let next = config::ThumbnailStyle::from_idx(opt_idx);
+            cfg.thumbnail_style = next;
+            state.thumbnail_style = next;
+            ui::components::cover::set_active_thumbnail_style(next);
+            state.cover_cache.clear();
+            state.invalidate_detail_image_protocols();
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Cover & Thumbnail Style: {}", next.label()), unix_now());
+        }
+        DownloadFragments => {
+            let frags = match opt_idx {
+                0 => 4,
+                1 => 8,
+                2 => 12,
+                _ => 16,
+            };
+            cfg.download_concurrent_fragments = frags;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Download Parallel Streams: {frags}x"), unix_now());
+        }
+        DownloadRateLimit => {
+            let limit = match opt_idx {
+                1 => Some("2M".to_string()),
+                2 => Some("5M".to_string()),
+                3 => Some("10M".to_string()),
+                4 => Some("25M".to_string()),
+                _ => None,
+            };
+            let lbl = limit.as_deref().unwrap_or("Unlimited").to_string();
+            cfg.download_rate_limit = limit;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Download Speed Limit: {lbl}"), unix_now());
+        }
         NetworkMode => {
             let next = match opt_idx {
                 0 => config::NetworkMode::Normal,
@@ -7348,6 +8449,30 @@ async fn apply_settings_dropdown_choice(
                 format!("❖ Playback Engine: {} ({})", cfg.player.label(), cfg.player.parity_badge()),
                 unix_now(),
             );
+        }
+        VideoDisplayMode => {
+            let next = config::VideoDisplayMode::from_idx(opt_idx);
+            cfg.video_display_mode = next;
+            state.video_display_mode = next;
+            let _ = cfg.save();
+            state.show_toast(format!("❖ Video Display Mode: {}", next.label()), unix_now());
+        }
+        HwdecMode => {
+            let next = config::HwdecMode::from_idx(opt_idx);
+            cfg.hwdec_mode = next;
+            let _ = cfg.save();
+            let dev = services::platform::detect_device_profile();
+            let caps = services::platform::detect_player_capabilities();
+            let resolved = next.resolve_mpv_hwdec(dev, caps);
+            if let Some(sock) = services::ipc::get_active_socket_path() {
+                let hw_str = resolved.to_string();
+                let lbl = format!("❖ Decoder: {} ({})", next.label(), resolved);
+                tokio::spawn(async move {
+                    let _ = services::remote::send_mpv_command(&sock, &["set_property", "hwdec", &hw_str]).await;
+                    let _ = services::remote::send_mpv_command(&sock, &["show-text", &lbl, "2200"]).await;
+                });
+            }
+            state.show_toast(format!("❖ Decoding Recipe: {} ({})", next.label(), resolved), unix_now());
         }
         PerformanceMode => {
             let next = config::PerformanceMode::ALL
@@ -7549,6 +8674,51 @@ async fn execute_hub_action(
             let _ = cfg.save();
             state.show_toast(format!("◈ Home Display Rows: {}", next.label()), unix_now());
         }
+        ModalProportion => {
+            let next = cfg.modal_proportion.cycle(delta >= 0);
+            cfg.modal_proportion = next;
+            state.modal_proportion = next;
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Popup & Studio Size: {}", next.label()), unix_now());
+        }
+        ThumbnailStyle => {
+            let next = cfg.thumbnail_style.cycle(delta >= 0);
+            cfg.thumbnail_style = next;
+            state.thumbnail_style = next;
+            ui::components::cover::set_active_thumbnail_style(next);
+            state.cover_cache.clear();
+            state.invalidate_detail_image_protocols();
+            state.needs_terminal_clear = true;
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Cover & Thumbnail Style: {}", next.label()), unix_now());
+        }
+        DownloadFragments => {
+            const STEPS: [u8; 4] = [4, 8, 12, 16];
+            let cur = STEPS
+                .iter()
+                .position(|&s| s >= cfg.download_concurrent_fragments)
+                .unwrap_or(3);
+            let next_idx = if delta >= 0 { (cur + 1) % 4 } else { (cur + 3) % 4 };
+            cfg.download_concurrent_fragments = STEPS[next_idx];
+            let _ = cfg.save();
+            state.show_toast(
+                format!("◈ Download Parallel Streams: {}x", cfg.download_concurrent_fragments),
+                unix_now(),
+            );
+        }
+        DownloadRateLimit => {
+            const CAPS: [Option<&str>; 5] = [None, Some("2M"), Some("5M"), Some("10M"), Some("25M")];
+            let cur = CAPS
+                .iter()
+                .position(|c| *c == cfg.download_rate_limit.as_deref())
+                .unwrap_or(0);
+            let next_idx = if delta >= 0 { (cur + 1) % 5 } else { (cur + 4) % 5 };
+            cfg.download_rate_limit = CAPS[next_idx].map(|s| s.to_string());
+            let lbl = cfg.download_rate_limit.as_deref().unwrap_or("Unlimited");
+            let _ = cfg.save();
+            state.show_toast(format!("◈ Download Speed Limit: {lbl}"), unix_now());
+        }
         NetworkMode => {
             cycle_network_mode(state, cfg, delta >= 0, tx).await;
         }
@@ -7705,6 +8875,34 @@ async fn execute_hub_action(
                 });
             }
             state.show_toast(format!("❖ Mastering Tier: {}", cfg.performance_mode.as_str()), unix_now());
+        }
+        VideoDisplayMode => {
+            cfg.video_display_mode = cfg.video_display_mode.cycle(delta >= 0);
+            state.video_display_mode = cfg.video_display_mode;
+            let _ = cfg.save();
+            state.show_toast(
+                format!("❖ Video Display Mode: {}", cfg.video_display_mode.label()),
+                unix_now(),
+            );
+        }
+        HwdecMode => {
+            cfg.hwdec_mode = cfg.hwdec_mode.cycle(delta >= 0);
+            let _ = cfg.save();
+            let dev = services::platform::detect_device_profile();
+            let caps = services::platform::detect_player_capabilities();
+            let resolved = cfg.hwdec_mode.resolve_mpv_hwdec(dev, caps);
+            if let Some(sock) = services::ipc::get_active_socket_path() {
+                let hw_str = resolved.to_string();
+                let lbl = format!("❖ Decoder: {} ({})", cfg.hwdec_mode.label(), resolved);
+                tokio::spawn(async move {
+                    let _ = services::remote::send_mpv_command(&sock, &["set_property", "hwdec", &hw_str]).await;
+                    let _ = services::remote::send_mpv_command(&sock, &["show-text", &lbl, "2200"]).await;
+                });
+            }
+            state.show_toast(
+                format!("❖ Decoding Recipe: {} ({})", cfg.hwdec_mode.label(), resolved),
+                unix_now(),
+            );
         }
         DebandMode => {
             cfg.deband_mode = cfg.deband_mode.next();
@@ -10158,6 +11356,9 @@ async fn play_queue_item(
             performance_mode: cfg.performance_mode,
             deband_mode: cfg.deband_mode,
             motion_mode: cfg.motion_mode,
+            hwdec_mode: cfg.hwdec_mode,
+            is_sprout: state.is_sprout_mode(),
+            video_display_mode: cfg.video_display_mode,
             referer: None,
             audio_urls: Vec::new(),
             has_demuxed_audio: false,
@@ -10174,6 +11375,9 @@ async fn play_queue_item(
     opts.performance_mode = cfg.performance_mode;
     opts.deband_mode = cfg.deband_mode;
     opts.motion_mode = cfg.motion_mode;
+    opts.hwdec_mode = cfg.hwdec_mode;
+    opts.is_sprout = state.is_sprout_mode();
+    opts.video_display_mode = cfg.video_display_mode;
     opts.sub_style = Some(cfg.subtitle_style.clone());
     opts.sub_delay_ms = state.subtitle_delay_ms;
     if state.anime4k_mode != config::Anime4KMode::Off {
@@ -11703,6 +12907,73 @@ fn toggle_info_hud_action(state: &mut AppState, pin: bool) {
     state.show_toast(msg, unix_now());
 }
 
+fn apply_terminal_video_menu_action(
+    act: state::TerminalVideoMenuAction,
+    state: &mut AppState,
+) {
+    match act {
+        state::TerminalVideoMenuAction::TogglePlay => {
+            state.terminal_video.paused = !state.terminal_video.paused;
+            if let Some(sock) = services::ipc::get_active_socket_path() {
+                tokio::spawn(async move {
+                    let _ = services::remote::send_mpv_command(&sock, &["cycle", "pause"]).await;
+                });
+            }
+        }
+        state::TerminalVideoMenuAction::SetLayout(layout) => {
+            let eff = if state.terminal_video.is_gpu_overlay
+                && layout == state::TerminalVideoLayout::Floating
+            {
+                state::TerminalVideoLayout::SplitRight
+            } else {
+                layout
+            };
+            state.terminal_video.layout = eff;
+            state.terminal_video.anchor_pos = None;
+            state.terminal_video.custom_size = None;
+            state.needs_terminal_clear = true;
+        }
+        state::TerminalVideoMenuAction::SizePreset(pct) => {
+            if state.terminal_video.layout.is_split() || state.terminal_video.is_gpu_overlay {
+                state.terminal_video.split_pct = pct.clamp(24, 78);
+            } else {
+                state.terminal_video.custom_size = None;
+                state.terminal_video.width_pct = pct.clamp(28, 94);
+            }
+            state.needs_terminal_clear = true;
+        }
+        state::TerminalVideoMenuAction::Grow => {
+            if state.terminal_video.layout.is_split() || state.terminal_video.is_gpu_overlay {
+                state.terminal_video.split_pct = (state.terminal_video.split_pct + 8).min(78);
+            } else {
+                state.terminal_video.custom_size = None;
+                state.terminal_video.width_pct = (state.terminal_video.width_pct + 8).min(94);
+            }
+            state.needs_terminal_clear = true;
+        }
+        state::TerminalVideoMenuAction::Shrink => {
+            if state.terminal_video.layout.is_split() || state.terminal_video.is_gpu_overlay {
+                state.terminal_video.split_pct =
+                    state.terminal_video.split_pct.saturating_sub(8).max(24);
+            } else {
+                state.terminal_video.custom_size = None;
+                state.terminal_video.width_pct =
+                    state.terminal_video.width_pct.saturating_sub(8).max(28);
+            }
+            state.needs_terminal_clear = true;
+        }
+        state::TerminalVideoMenuAction::Close => {
+            state.queue.manual_stop = true;
+            state.stop_player();
+            state.terminal_video.reset();
+            let mut stdout = std::io::stdout();
+            let _ = services::terminal_video::clear_kitty_video(&mut stdout);
+            let _ = std::io::Write::flush(&mut stdout);
+            state.needs_terminal_clear = true;
+        }
+    }
+}
+
 // ── Tailored Algorithm Screens ────────────────────────────────────────────────
 
 fn handle_tailored_wizard(
@@ -12509,6 +13780,9 @@ async fn start_playback(
     opts.performance_mode = cfg.performance_mode;
     opts.deband_mode = cfg.deband_mode;
     opts.motion_mode = cfg.motion_mode;
+    opts.hwdec_mode = cfg.hwdec_mode;
+    opts.is_sprout = state.is_sprout_mode();
+    opts.video_display_mode = cfg.video_display_mode;
     state.last_play_options = Some(opts.clone());
     let anime_id = state.selected_anime.as_ref().map(|a| a.id).unwrap_or(0);
     let season_year = state.selected_anime.as_ref().and_then(|a| a.season_year);
@@ -12810,7 +14084,10 @@ async fn start_playback(
     let mal_id_opt = state.anime_mal_ids.get(&anime_id).copied();
     let (resolved_engine, _) = api::player::resolve_engine_executable(&opts.player);
 
-    if opts.stream_url.is_some() && resolved_engine != config::Player::Celluloid {
+    if opts.stream_url.is_some()
+        && resolved_engine != config::Player::Celluloid
+        && !opts.video_display_mode.is_terminal_box()
+    {
         let variant = services::loading_art::next_loading_variant_index();
         opts.loading_image =
             services::loading_art::generate_y2k_loading_screen(&title, episode, variant)
@@ -12818,32 +14095,131 @@ async fn start_playback(
     }
     let has_loading_screen = opts.loading_image.is_some();
 
-    let mut child = match api::player::spawn_async(&opts) {
-        Ok(c) => c,
-        Err(e) => {
-            state.screen = Screen::Detail;
-            state.show_toast(format!("Playback failed: {e}"), unix_now());
-            return;
+    state.terminal_video.reset();
+    let pip_backend = services::pip::detect_linux_pip_backend();
+    let gpu_overlay_supported = matches!(
+        pip_backend,
+        services::pip::LinuxPipBackend::Hyprland | services::pip::LinuxPipBackend::Sway
+    );
+    if opts.video_display_mode.is_gpu_overlay() && !gpu_overlay_supported {
+        let msg = match pip_backend {
+            services::pip::LinuxPipBackend::UnsupportedWayland(ref de) => {
+                format!("GPU Split Overlay unsupported on {de} -> using Terminal Box")
+            }
+            _ => "GPU Split Overlay requires Hyprland/Sway -> using Terminal Box".to_string(),
+        };
+        state.show_toast(msg, unix_now());
+        opts.video_display_mode = config::VideoDisplayMode::TerminalBoxAuto;
+    }
+
+    let use_piped_terminal_box = opts.video_display_mode.is_terminal_box()
+        && !opts.video_display_mode.is_gpu_overlay()
+        && opts.stream_url.is_some();
+    let font_size = state.picker.map(|p| p.font_size).unwrap_or((10, 20));
+    let (tw, th) = state.last_terminal_size;
+    let term_rect = ratatui::layout::Rect::new(0, 0, tw.max(60), th.max(20));
+
+    let mut child = if use_piped_terminal_box {
+        let kitty_ok = state
+            .picker
+            .is_some_and(|p| p.protocol_type == ratatui_image::picker::ProtocolType::Kitty);
+        let box_w = ((tw as u32 * state.terminal_video.split_pct as u32) / 100).max(40) as u16;
+        let box_h = th.saturating_sub(4).max(16);
+        match api::player::spawn_terminal_video_mpv(&opts, kitty_ok, box_w, box_h, font_size) {
+            Ok((mut c, used_kitty, tct_cols, tct_rows)) => {
+                if let Some(stdout) = c.stdout.take() {
+                    let abort = services::terminal_video::spawn_terminal_video_reader(
+                        stdout,
+                        used_kitty,
+                        tct_cols,
+                        tct_rows,
+                        state.terminal_video.slot.clone(),
+                    );
+                    state.terminal_video.reader_abort = Some(abort);
+                }
+                state.terminal_video.active = true;
+                state.terminal_video.is_gpu_overlay = false;
+                state.terminal_video.focused = true;
+                state.terminal_video.paused = false;
+                state.terminal_video.title = format!("{title} · Ep {episode:02}");
+                state.needs_terminal_clear = true;
+                c
+            }
+            Err(e) => {
+                state.screen = Screen::Detail;
+                state.show_toast(format!("Terminal Video launch failed: {e}"), unix_now());
+                return;
+            }
+        }
+    } else {
+        match api::player::spawn_async(&opts) {
+            Ok(c) => {
+                if opts.video_display_mode.is_gpu_overlay() {
+                    state.terminal_video.active = true;
+                    state.terminal_video.is_gpu_overlay = true;
+                    if state.terminal_video.layout == state::TerminalVideoLayout::Floating {
+                        state.terminal_video.layout = state::TerminalVideoLayout::SplitRight;
+                    }
+                    state.terminal_video.focused = false;
+                    state.terminal_video.paused = false;
+                    state.terminal_video.title = format!("{title} · Ep {episode:02}");
+                    state.needs_terminal_clear = true;
+                }
+                c
+            }
+            Err(e) => {
+                state.screen = Screen::Detail;
+                state.show_toast(format!("Playback failed: {e}"), unix_now());
+                return;
+            }
         }
     };
     let player_pid = child.id();
     state.live_playback.player_pid = player_pid;
-    #[cfg(target_os = "linux")]
-    {
-        let corner = state.pip_corner_idx;
-        let auto_pip = opts.auto_pip;
-        let auto_fs = opts.auto_fullscreen;
-        let tx_wl = tx.clone();
-        tokio::spawn(async move {
-            let (outcome, yielded) =
-                services::pip::bring_player_to_front(player_pid, corner, auto_pip, auto_fs).await;
-            let _ = tx_wl.send(AppMessage::WaylandYieldedFullscreen(yielded)).await;
-            let _ = tx_wl.send(AppMessage::LinuxPipOutcome(outcome)).await;
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    if opts.auto_pip {
-        spawn_linux_pip_task(true, state.pip_corner_idx, player_pid, true, Some(tx.clone()));
+    state.terminal_video.player_pid = player_pid;
+    if opts.video_display_mode.is_gpu_overlay() {
+        // Compute exact initial 16:9 split viewport & lock borderless GPU mpv into it on map
+        if let (_, Some((_, br))) = ui::terminal_video::compute_split_areas(term_rect, state) {
+            let inner_vp = ratatui::layout::Rect::new(
+                br.x.saturating_add(1),
+                br.y.saturating_add(1),
+                br.width.saturating_sub(2),
+                br.height.saturating_sub(3),
+            );
+            let init_vp = ui::terminal_video::fit_16_9_rect(inner_vp, font_size);
+            state.terminal_video.last_overlay_rect = Some(init_vp);
+            state.terminal_video.last_overlay_visible = Some(true);
+            state.terminal_video.last_overlay_sync = Some(std::time::Instant::now());
+            let handle = tokio::spawn(async move {
+                let _ = services::pip::sync_gpu_overlay_window(
+                    player_pid,
+                    term_rect,
+                    Some(init_vp),
+                    true,
+                )
+                .await;
+            });
+            state.terminal_video.replace_overlay_sync(handle.abort_handle());
+        }
+    } else if !use_piped_terminal_box {
+        #[cfg(target_os = "linux")]
+        {
+            let corner = state.pip_corner_idx;
+            let auto_pip = opts.auto_pip;
+            let auto_fs = opts.auto_fullscreen;
+            let tx_wl = tx.clone();
+            tokio::spawn(async move {
+                let (outcome, yielded) =
+                    services::pip::bring_player_to_front(player_pid, corner, auto_pip, auto_fs)
+                        .await;
+                let _ = tx_wl.send(AppMessage::WaylandYieldedFullscreen(yielded)).await;
+                let _ = tx_wl.send(AppMessage::LinuxPipOutcome(outcome)).await;
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        if opts.auto_pip {
+            spawn_linux_pip_task(true, state.pip_corner_idx, player_pid, true, Some(tx.clone()));
+        }
     }
 
     state.show_toast(

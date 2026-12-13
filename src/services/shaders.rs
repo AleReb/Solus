@@ -569,6 +569,7 @@ pub fn build_shader_arg(mode: Anime4KMode) -> Option<String> {
 
 /// High-precision `libmpv` / `libplacebo` mastering, debanding, anti-ringing, and 24p motion flags
 /// formatted as `key=value` entries for `shared_mpv_kv_flags`.
+#[allow(dead_code)]
 pub fn mpv_mastering_kv_flags(
     shader_mode: Anime4KMode,
     perf: PerformanceMode,
@@ -578,16 +579,46 @@ pub fn mpv_mastering_kv_flags(
     dev: &DeviceProfile,
     caps: &PlayerCapabilities,
 ) -> Vec<String> {
+    mpv_mastering_kv_flags_with_hwdec(
+        shader_mode,
+        perf,
+        deband,
+        motion,
+        crate::config::HwdecMode::default(),
+        has_shaders,
+        dev,
+        caps,
+    )
+}
+
+/// High-precision `libmpv` / `libplacebo` mastering flags with explicit decoding recipe.
+#[allow(clippy::too_many_arguments)]
+pub fn mpv_mastering_kv_flags_with_hwdec(
+    shader_mode: Anime4KMode,
+    perf: PerformanceMode,
+    deband: DebandMode,
+    motion: MotionMode,
+    hwdec_mode: crate::config::HwdecMode,
+    has_shaders: bool,
+    dev: &DeviceProfile,
+    caps: &PlayerCapabilities,
+) -> Vec<String> {
+    let resolved_hwdec = hwdec_mode.resolve_mpv_hwdec(dev, caps);
     let mut kv = vec![
         format!("vo={}", caps.effective_vo()),
         format!("gpu-api={}", caps.effective_gpu_api(dev)),
-        "hwdec=auto-safe".to_string(),
+        format!("hwdec={resolved_hwdec}"),
         "vd-lavc-dr=yes".to_string(),
         "target-prim=auto".to_string(),
         "target-trc=auto".to_string(),
         "dither-depth=auto".to_string(),
         "tone-mapping=spline".to_string(),
     ];
+    if hwdec_mode.uses_vd_queue(dev, caps) {
+        kv.push("vd-queue-enable=yes".to_string());
+        kv.push("vd-queue-max-bytes=512MiB".to_string());
+        kv.push("vd-queue-max-samples=24".to_string());
+    }
 
     if caps.has_perceptual_gamut {
         kv.push("gamut-mapping-mode=perceptual".to_string());
@@ -738,6 +769,7 @@ mod tests {
             has_d3d11: false,
             has_opengl: true,
             has_wayland_app_id: false,
+            has_vd_queue: true,
         };
         let files = build_shader_files_with_caps(
             Anime4KMode::Balanced,

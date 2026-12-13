@@ -2425,6 +2425,27 @@ pub fn verify_and_align_external_candidate_text(
     Some((styled, sync))
 }
 
+/// Instant non-blocking preparation of `StreamNative` subtitles for progressive first-provider
+/// emissions so Playback Options unlocks in 1–2s while full 3-gate verification runs in the background.
+pub fn quick_prepare_stream_native_subtitles(
+    candidates: &[crate::api::subtitles::SubtitleOption],
+) -> Vec<crate::api::subtitles::SubtitleOption> {
+    let mut quick: Vec<crate::api::subtitles::SubtitleOption> = candidates
+        .iter()
+        .filter(|s| !s.is_none() && !s.url.is_empty() && s.is_stream_native())
+        .cloned()
+        .map(|mut opt| {
+            if !opt.stream_label.contains("[Native") {
+                opt.stream_label = format!("{} [Native · 0ms]", opt.name);
+            }
+            opt
+        })
+        .collect();
+    crate::api::subtitles::prioritize_subtitles(&mut quick);
+    crate::api::subtitles::SubtitleOption::ensure_none_option_first(&mut quick);
+    quick
+}
+
 /// Live 3-Gate Verified Subtitle Truth Detector for Playback Configurator.
 /// Probes all candidate tracks concurrently (reachability + script authenticity + `< 20ms`
 /// sync-proof against the stream's `0ms` `StreamNative` English anchor), pre-bakes passing
@@ -2450,7 +2471,7 @@ pub async fn verify_and_prebake_subtitles(
 
     let mut anchor_url_and_text: Option<(String, String, Vec<(f64, f64)>)> = None;
     if let Some(ref anch) = anchor_opt {
-        if let Ok(text) = download_subtitle_text_smart_for_lang(client, &anch.url, 4, Some(&anch.code)).await {
+        if let Ok(text) = download_subtitle_text_smart_for_lang(client, &anch.url, 2, Some(&anch.code)).await {
             let cues = parse_subtitle_intervals(&text);
             if cues.len() >= 8 {
                 anchor_url_and_text = Some((anch.url.clone(), text, cues));
@@ -2459,7 +2480,7 @@ pub async fn verify_and_prebake_subtitles(
     }
 
     let anchor_arc = Arc::new(anchor_url_and_text);
-    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let sem = Arc::new(tokio::sync::Semaphore::new(10));
 
     let futs = candidates.into_iter().map(|mut opt| {
         let client = client.clone();
@@ -2474,10 +2495,10 @@ pub async fn verify_and_prebake_subtitles(
             let _permit = sem.acquire_owned().await.ok()?;
             let iso = iso639_2_for_lang(&opt.code);
 
-            // Build ordered URL list: primary + up to 3 mirrors
+            // Build ordered URL list: primary + up to 1 fallback mirror (keeps worst-case <= 4s per track)
             let mut urls: Vec<String> = vec![opt.url.clone()];
             for m in &opt.mirror_urls {
-                if !m.is_empty() && !urls.contains(m) {
+                if !m.is_empty() && !urls.contains(m) && urls.len() < 2 {
                     urls.push(m.clone());
                 }
             }
@@ -2490,10 +2511,10 @@ pub async fn verify_and_prebake_subtitles(
                         if a_url == url {
                             Some(a_txt.clone())
                         } else {
-                            download_subtitle_text_smart_for_lang(&client, url, 3, Some(iso)).await.ok()
+                            download_subtitle_text_smart_for_lang(&client, url, 2, Some(iso)).await.ok()
                         }
                     } else {
-                        download_subtitle_text_smart_for_lang(&client, url, 3, Some(iso)).await.ok()
+                        download_subtitle_text_smart_for_lang(&client, url, 2, Some(iso)).await.ok()
                     };
 
                     if let Some(raw_text) = text_opt {
@@ -2525,7 +2546,7 @@ pub async fn verify_and_prebake_subtitles(
             };
 
             for url in &urls {
-                let Ok(raw_text) = download_subtitle_text_smart_for_lang(&client, url, 3, Some(iso)).await else {
+                let Ok(raw_text) = download_subtitle_text_smart_for_lang(&client, url, 2, Some(iso)).await else {
                     continue;
                 };
                 if let Some((baked_text, sync)) = verify_and_align_external_candidate_text(&raw_text, iso, anchor_cues) {
@@ -2552,11 +2573,19 @@ pub async fn verify_and_prebake_subtitles(
         }
     });
 
-    let mut verified: Vec<SubtitleOption> = futures_util::future::join_all(futs)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+    // Stream results through FuturesUnordered with a strict 6.5s overall deadline so a slow CDN
+    // never stalls Playback Options for 30–60s; every track verified before the deadline is kept!
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let mut pool: FuturesUnordered<_> = futs.collect();
+    let mut verified: Vec<SubtitleOption> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(6500);
+    loop {
+        match tokio::time::timeout_at(deadline, pool.next()).await {
+            Ok(Some(Some(opt))) => verified.push(opt),
+            Ok(Some(None)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
     crate::api::subtitles::prioritize_subtitles(&mut verified);
     verified
 }

@@ -1365,8 +1365,89 @@ pub fn sort_providers_for_sub_lang(providers: &mut [ProviderOption], sub_lang_or
         } else {
             0
         };
-        (embed_penalty, provider_rank_priority(&p.id))
+        (embed_penalty, provider_speed_sort_key(&p.id))
     });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProviderSpeedStats {
+    avg_ms: u64,
+    consecutive_failures: u8,
+    last_fail_at: Option<std::time::Instant>,
+}
+
+fn provider_speed_table() -> &'static std::sync::Mutex<HashMap<String, ProviderSpeedStats>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ProviderSpeedStats>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn provider_family_key(id: &str) -> &'static str {
+    if id.starts_with("megaplay") {
+        "megaplay"
+    } else if id.starts_with("vidmoly") || id.contains("9anime") {
+        "9anime"
+    } else if id.starts_with("hd") || id.contains("hianime") {
+        "hianime"
+    } else if id.starts_with("zoko") {
+        "zoko"
+    } else if id.starts_with("animeheaven") {
+        "animeheaven"
+    } else if id.starts_with("animegg") {
+        "animegg"
+    } else {
+        "other"
+    }
+}
+
+/// Record a provider probe outcome (milliseconds on success, or failure) so Solus automatically
+/// ranks the fastest healthy sources first and avoids stalling on dead mirrors.
+pub fn record_provider_probe_result(family: &str, elapsed_ms: u64, succeeded: bool) {
+    if let Ok(mut map) = provider_speed_table().lock() {
+        let entry = map.entry(family.to_string()).or_insert(ProviderSpeedStats {
+            avg_ms: elapsed_ms.clamp(100, 9000),
+            consecutive_failures: 0,
+            last_fail_at: None,
+        });
+        if succeeded {
+            entry.avg_ms = ((entry.avg_ms * 3) + elapsed_ms.clamp(50, 9000)) / 4;
+            entry.consecutive_failures = 0;
+            entry.last_fail_at = None;
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_fail_at = Some(std::time::Instant::now());
+        }
+    }
+}
+
+fn provider_in_cooldown(family: &str) -> bool {
+    provider_speed_table()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(family).copied())
+        .is_some_and(|st| {
+            st.consecutive_failures >= 3
+                && st
+                    .last_fail_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(75))
+        })
+}
+
+/// Sort key combining measured speed tier (fastest healthy first) with base quality priority.
+pub fn provider_speed_sort_key(id: &str) -> (u8, u64, u8) {
+    let family = provider_family_key(id);
+    let base = provider_rank_priority(id);
+    if let Ok(map) = provider_speed_table().lock() {
+        if let Some(st) = map.get(family) {
+            if st.consecutive_failures == 0 {
+                // Bucket latency into 400ms bands so similarly fast providers keep their quality rank
+                let bucket = (st.avg_ms / 400).min(20);
+                return (0, bucket, base);
+            }
+            return (1, 20 + st.consecutive_failures as u64, base);
+        }
+    }
+    (0, 5, base)
 }
 
 fn provider_rank_priority(id: &str) -> u8 {
@@ -1382,6 +1463,612 @@ fn provider_rank_priority(id: &str) -> u8 {
     }
 }
 
+#[derive(Default)]
+struct ProgressiveProbeAccumulator {
+    zoko_res: Option<StreamInfo>,
+    zoko_dub: bool,
+    zoko_proxy: bool,
+    zoko_hsub: bool,
+    combined_hls_provs: Vec<(StreamInfo, ProviderOption)>,
+    animeheaven_prov: Option<ProviderOption>,
+    animegg_prov: Option<ProviderOption>,
+    ext_subs: Vec<SubtitleOption>,
+}
+
+impl ProgressiveProbeAccumulator {
+    fn assemble_snapshot(
+        &self,
+        identity: &AnimeSearchIdentity,
+        episode: u32,
+        is_dub: bool,
+        verified_subs_override: Option<Vec<SubtitleOption>>,
+    ) -> StreamInfo {
+        let mut info = if let Some((best_hls, _)) = self.combined_hls_provs.first() {
+            let mut cloned = best_hls.clone();
+            cloned.dub_available = cloned.dub_available || self.zoko_dub || is_dub;
+            cloned
+        } else if let Some(ref z_info) = self.zoko_res {
+            let mut cloned = z_info.clone();
+            cloned.dub_available = cloned.dub_available || self.zoko_dub || is_dub;
+            cloned
+        } else if let Some(ref ah) = self.animeheaven_prov {
+            StreamInfo {
+                master_url: ah.master_url.clone(),
+                qualities: ah.qualities.clone(),
+                subtitles: vec![SubtitleOption::default_english()],
+                audio_tracks: Vec::new(),
+                providers: Vec::new(),
+                dub_available: is_dub || ah.supports_dub,
+                ladder: None,
+            }
+        } else if let Some(ref agg) = self.animegg_prov {
+            StreamInfo {
+                master_url: agg.master_url.clone(),
+                qualities: agg.qualities.clone(),
+                subtitles: vec![SubtitleOption::default_english()],
+                audio_tracks: Vec::new(),
+                providers: Vec::new(),
+                dub_available: is_dub || agg.supports_dub,
+                ladder: None,
+            }
+        } else {
+            StreamInfo {
+                master_url: None,
+                qualities: Vec::new(),
+                subtitles: vec![SubtitleOption::default_english()],
+                audio_tracks: Vec::new(),
+                providers: Vec::new(),
+                dub_available: false,
+                ladder: None,
+            }
+        };
+
+        if let Some(ref mut ladder) = info.ladder {
+            ladder.anime_id = identity.anilist_id;
+            ladder.episode = episode;
+            ladder.is_dub = is_dub;
+        }
+
+        // Merge subtitles discovered across all resolved sources (StreamNative prioritized)
+        let mut existing_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, sub) in info.subtitles.iter().enumerate() {
+            existing_idx.insert(sub.code.clone(), idx);
+        }
+        let mut merge_sub = |sub: SubtitleOption| {
+            if sub.url.is_empty() {
+                return;
+            }
+            if let Some(&idx) = existing_idx.get(&sub.code) {
+                let slot = &mut info.subtitles[idx];
+                if slot.url.is_empty() {
+                    *slot = sub;
+                } else if slot.source != SubtitleSource::StreamNative
+                    && sub.source == SubtitleSource::StreamNative
+                {
+                    let old_url = slot.url.clone();
+                    let mut mirrors = sub.mirror_urls.clone();
+                    if !old_url.is_empty() && old_url != sub.url && !mirrors.contains(&old_url) {
+                        mirrors.push(old_url);
+                    }
+                    for m in &slot.mirror_urls {
+                        if m != &sub.url && !mirrors.contains(m) && mirrors.len() < 4 {
+                            mirrors.push(m.clone());
+                        }
+                    }
+                    *slot = sub;
+                    slot.mirror_urls = mirrors;
+                } else {
+                    if sub.url != slot.url
+                        && !slot.mirror_urls.contains(&sub.url)
+                        && slot.mirror_urls.len() < 4
+                    {
+                        slot.mirror_urls.push(sub.url);
+                    }
+                    for m in sub.mirror_urls {
+                        if m != slot.url && !slot.mirror_urls.contains(&m) && slot.mirror_urls.len() < 4
+                        {
+                            slot.mirror_urls.push(m);
+                        }
+                    }
+                }
+            } else {
+                let idx = info.subtitles.len();
+                existing_idx.insert(sub.code.clone(), idx);
+                info.subtitles.push(sub);
+            }
+        };
+        if let Some(ref z_info) = self.zoko_res {
+            for sub in &z_info.subtitles {
+                merge_sub(sub.clone());
+            }
+        }
+        for (hi_info, _) in &self.combined_hls_provs {
+            for sub in &hi_info.subtitles {
+                merge_sub(sub.clone());
+            }
+        }
+        for ext in &self.ext_subs {
+            merge_sub(ext.clone());
+        }
+
+        if let Some(verified_subs) = verified_subs_override {
+            info.subtitles = verified_subs;
+            SubtitleOption::ensure_none_option_first(&mut info.subtitles);
+        } else {
+            info.subtitles = crate::services::subsync::quick_prepare_stream_native_subtitles(&info.subtitles);
+        }
+
+        let mut all_subtitles = info.subtitles.clone();
+        SubtitleOption::ensure_none_option_first(&mut all_subtitles);
+        let dub_avail = info.dub_available
+            || (!self.combined_hls_provs.is_empty()
+                && self.combined_hls_provs.iter().any(|(_, p)| p.supports_dub))
+            || self.animeheaven_prov.as_ref().is_some_and(|p| p.supports_dub)
+            || self.animegg_prov.as_ref().is_some_and(|p| p.supports_dub);
+
+        let mut verified_providers: Vec<ProviderOption> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_stream_keys: HashSet<String> = HashSet::new();
+
+        if let Some(ref z_info) = self.zoko_res {
+            if let Some(ref m_url) = z_info.master_url {
+                if !m_url.is_empty() && !z_info.qualities.is_empty() {
+                    let best_res = z_info.qualities.first().map(|q| q.label.clone());
+                    verified_providers.push(ProviderOption {
+                        id: "zoko".to_string(),
+                        name: if self.zoko_hsub {
+                            "ZokoAnime (Hardsub)".to_string()
+                        } else {
+                            "ZokoAnime".to_string()
+                        },
+                        server_label: if self.zoko_proxy {
+                            "ZokoAnime Direct (Proxy)".to_string()
+                        } else {
+                            "ZokoAnime Direct".to_string()
+                        },
+                        master_url: Some(m_url.clone()),
+                        qualities: z_info.qualities.clone(),
+                        subtitles: if self.zoko_hsub {
+                            Vec::new()
+                        } else {
+                            all_subtitles.clone()
+                        },
+                        supports_sub: true,
+                        supports_dub: self.zoko_dub || dub_avail,
+                        is_verified: true,
+                        verified_res: best_res,
+                        referer: Some("https://zokoanime.video/".to_string()),
+                        needs_hls_proxy: self.zoko_proxy,
+                        embedded_sub: if self.zoko_hsub {
+                            EmbeddedSubtitleKind::HardsubEn
+                        } else {
+                            EmbeddedSubtitleKind::None
+                        },
+                    });
+                    seen_ids.insert("zoko".to_string());
+                    seen_stream_keys.insert(normalize_stream_dedup_key(m_url));
+                }
+            }
+        }
+
+        for (hi_info, hi_prov_ref) in &self.combined_hls_provs {
+            let mut hi_prov = hi_prov_ref.clone();
+            let Some(ref m_url) = hi_prov.master_url else {
+                continue;
+            };
+            if m_url.is_empty() {
+                continue;
+            }
+            let dedup_key = normalize_stream_dedup_key(m_url);
+            if !seen_ids.insert(hi_prov.id.clone()) || !seen_stream_keys.insert(dedup_key) {
+                continue;
+            }
+            if hi_prov.qualities.is_empty() {
+                hi_prov.qualities = hi_info.qualities.clone();
+            }
+            hi_prov.subtitles = if hi_prov.embedded_sub.has_baked_english() {
+                Vec::new()
+            } else {
+                all_subtitles.clone()
+            };
+            hi_prov.is_verified = true;
+            hi_prov.verified_res = hi_prov.qualities.first().map(|q| q.label.clone());
+            verified_providers.push(hi_prov);
+        }
+
+        if let Some(mut ah_prov) = self.animeheaven_prov.clone() {
+            if ah_prov.master_url.as_deref().is_some_and(|u| !u.is_empty())
+                && seen_ids.insert(ah_prov.id.clone())
+            {
+                ah_prov.subtitles = if ah_prov.embedded_sub.has_baked_english() {
+                    Vec::new()
+                } else {
+                    all_subtitles.clone()
+                };
+                ah_prov.is_verified = true;
+                verified_providers.push(ah_prov);
+            }
+        }
+
+        if let Some(mut agg_prov) = self.animegg_prov.clone() {
+            if agg_prov.master_url.as_deref().is_some_and(|u| !u.is_empty())
+                && seen_ids.insert(agg_prov.id.clone())
+            {
+                agg_prov.subtitles = if agg_prov.embedded_sub.has_baked_english() {
+                    Vec::new()
+                } else {
+                    all_subtitles.clone()
+                };
+                agg_prov.is_verified = true;
+                verified_providers.push(agg_prov);
+            }
+        }
+
+        if !verified_providers.is_empty()
+            && verified_providers.iter().all(|p| p.embedded_sub.has_baked_english())
+        {
+            info.subtitles = Vec::new();
+        }
+
+        verified_providers.sort_by_key(|p| provider_speed_sort_key(&p.id));
+        info.providers = filter_verified_providers(verified_providers);
+        info.dub_available = dub_avail;
+        info
+    }
+
+    fn collect_raw_subtitles(&self, identity: &AnimeSearchIdentity, episode: u32, is_dub: bool) -> Vec<SubtitleOption> {
+        let mut raw: Vec<SubtitleOption> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut push_sub = |sub: SubtitleOption| {
+            if sub.url.is_empty() {
+                return;
+            }
+            if let Some(&idx) = seen.get(&sub.code) {
+                let slot = &mut raw[idx];
+                if slot.source != SubtitleSource::StreamNative && sub.source == SubtitleSource::StreamNative {
+                    let old_url = slot.url.clone();
+                    let mut mirrors = sub.mirror_urls.clone();
+                    if !old_url.is_empty() && old_url != sub.url && !mirrors.contains(&old_url) {
+                        mirrors.push(old_url);
+                    }
+                    *slot = sub;
+                    slot.mirror_urls = mirrors;
+                } else if sub.url != slot.url
+                    && !slot.mirror_urls.contains(&sub.url)
+                    && slot.mirror_urls.len() < 4
+                {
+                    slot.mirror_urls.push(sub.url);
+                }
+            } else {
+                let idx = raw.len();
+                seen.insert(sub.code.clone(), idx);
+                raw.push(sub);
+            }
+        };
+        if let Some(ref z) = self.zoko_res {
+            for s in &z.subtitles {
+                push_sub(s.clone());
+            }
+        }
+        for (hi, _) in &self.combined_hls_provs {
+            for s in &hi.subtitles {
+                push_sub(s.clone());
+            }
+        }
+        for ext in &self.ext_subs {
+            push_sub(ext.clone());
+        }
+        let _ = (identity, episode, is_dub);
+        raw
+    }
+}
+
+enum ProbeBatch {
+    Zoko(Option<StreamInfo>, bool, bool, bool),
+    Hls(&'static str, Vec<(StreamInfo, ProviderOption)>),
+    AnimeHeaven(Option<ProviderOption>),
+    AnimeGg(Option<ProviderOption>),
+    ExternalSubs(Vec<SubtitleOption>),
+}
+
+/// Fastest-first progressive stream discovery across all independent verified providers.
+/// Fires every provider concurrently at `t = 0ms` (never blocking non-MAL sources on `fetch_mal_id`)
+/// and invokes `on_update(snapshot, still_probing)` the instant the first healthy provider resolves,
+/// then streams additional providers and finally 3-gate verified subtitles without freezing the UI.
+pub async fn fetch_stream_info_progressive<F>(
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+    force_ipv4: bool,
+    timeout_secs: u64,
+    mut on_update: F,
+) -> StreamInfo
+where
+    F: FnMut(StreamInfo, bool) + Send,
+{
+    let client = build_http_client(force_ipv4, timeout_secs.clamp(4, 7));
+    let probe_timeout = Duration::from_secs(timeout_secs.clamp(4, 6));
+    let query_title = identity.primary_query();
+    let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<ProbeBatch>(16);
+
+    // 1. MAL-based providers (Zoko + MegaPlay Direct): resolve MAL ID inside this branch only!
+    {
+        let c = client.clone();
+        let tx = batch_tx.clone();
+        let mal_opt = identity.mal_id;
+        let anilist_id = identity.anilist_id;
+        tokio::spawn(async move {
+            let resolved_mal = match mal_opt {
+                Some(mid) => Some(mid),
+                None => tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    fetch_mal_id(&c, anilist_id),
+                )
+                .await
+                .ok()
+                .flatten(),
+            };
+            let Some(mid) = resolved_mal else {
+                return;
+            };
+            let c_z = c.clone();
+            let tx_z = tx.clone();
+            let zoko_task = tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let z_timeout = if provider_in_cooldown("zoko") {
+                    Duration::from_secs(3)
+                } else {
+                    probe_timeout
+                };
+                let res = tokio::time::timeout(z_timeout, async {
+                    let (mut res, dub_avail) = tokio::join!(
+                        fetch_stream_for_mal_with_mode(&c_z, mid, episode, is_dub),
+                        check_mal_dub_available(&c_z, mid, episode)
+                    );
+                    if let Ok((ref mut z_info, used_hsub)) = res {
+                        let probe_url = z_info
+                            .qualities
+                            .first()
+                            .map(|q| q.url.as_str())
+                            .filter(|u| !u.is_empty())
+                            .or(z_info.master_url.as_deref())
+                            .unwrap_or("");
+                        let (ok, needs_proxy) =
+                            probe_hls_segment_health(&c_z, probe_url, "https://zokoanime.video/")
+                                .await;
+                        if !ok {
+                            return (None, dub_avail, false, false);
+                        }
+                        for q in &mut z_info.qualities {
+                            q.needs_hls_proxy = needs_proxy;
+                        }
+                        return (Some(z_info.clone()), dub_avail, needs_proxy, used_hsub);
+                    }
+                    (None, dub_avail, false, false)
+                })
+                .await
+                .unwrap_or((None, false, false, false));
+                record_provider_probe_result("zoko", t0.elapsed().as_millis() as u64, res.0.is_some());
+                let _ = tx_z.send(ProbeBatch::Zoko(res.0, res.1, res.2, res.3)).await;
+            });
+
+            let c_m = c.clone();
+            let tx_m = tx.clone();
+            let mp_task = tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let mp_timeout = if provider_in_cooldown("megaplay") {
+                    Duration::from_secs(3)
+                } else {
+                    probe_timeout
+                };
+                let provs = tokio::time::timeout(
+                    mp_timeout,
+                    fetch_megaplay_direct_providers(&c_m, mid, episode, is_dub),
+                )
+                .await
+                .unwrap_or_default();
+                record_provider_probe_result(
+                    "megaplay",
+                    t0.elapsed().as_millis() as u64,
+                    !provs.is_empty(),
+                );
+                let _ = tx_m.send(ProbeBatch::Hls("megaplay", provs)).await;
+            });
+            let _ = tokio::join!(zoko_task, mp_task);
+        });
+    }
+
+    // 2. 9anime / Vidmoly Direct (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("9anime") {
+                Duration::from_secs(3)
+            } else {
+                probe_timeout
+            };
+            let provs = tokio::time::timeout(
+                to,
+                fetch_9anime_and_vidmoly_providers(&c, &id, episode, is_dub),
+            )
+            .await
+            .unwrap_or_default();
+            record_provider_probe_result("9anime", t0.elapsed().as_millis() as u64, !provs.is_empty());
+            let _ = tx.send(ProbeBatch::Hls("9anime", provs)).await;
+        });
+    }
+
+    // 3. HiAnime.fm (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("hianime") {
+                Duration::from_secs(3)
+            } else {
+                probe_timeout
+            };
+            let provs = tokio::time::timeout(
+                to,
+                fetch_all_hianime_providers_identity(&c, &id, episode, is_dub),
+            )
+            .await
+            .unwrap_or_default();
+            record_provider_probe_result("hianime", t0.elapsed().as_millis() as u64, !provs.is_empty());
+            let _ = tx.send(ProbeBatch::Hls("hianime", provs)).await;
+        });
+    }
+
+    // 4. AnimeHeaven Direct (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("animeheaven") {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(5)
+            };
+            let prov = tokio::time::timeout(
+                to,
+                fetch_animeheaven_provider(&c, &id, episode, is_dub),
+            )
+            .await
+            .ok()
+            .flatten();
+            record_provider_probe_result("animeheaven", t0.elapsed().as_millis() as u64, prov.is_some());
+            let _ = tx.send(ProbeBatch::AnimeHeaven(prov)).await;
+        });
+    }
+
+    // 5. AnimeGG Direct (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("animegg") {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(5)
+            };
+            let prov = tokio::time::timeout(
+                to,
+                fetch_animegg_provider(&c, &id, episode, is_dub),
+            )
+            .await
+            .ok()
+            .flatten();
+            record_provider_probe_result("animegg", t0.elapsed().as_millis() as u64, prov.is_some());
+            let _ = tx.send(ProbeBatch::AnimeGg(prov)).await;
+        });
+    }
+
+    // 6. External Subtitles (starts at t = 0ms, capped at 4.5s)
+    {
+        let c = client.clone();
+        let tx = batch_tx.clone();
+        let aid = identity.anilist_id;
+        let q = query_title.clone();
+        tokio::spawn(async move {
+            let subs = tokio::time::timeout(
+                Duration::from_millis(4500),
+                fetch_external_subtitles(&c, aid, &q, episode),
+            )
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(ProbeBatch::ExternalSubs(subs)).await;
+        });
+    }
+
+    drop(batch_tx);
+
+    let mut acc = ProgressiveProbeAccumulator::default();
+    let mut emitted_provider_count = 0usize;
+    let overall_provider_deadline =
+        tokio::time::Instant::now() + probe_timeout + Duration::from_secs(2);
+
+    loop {
+        match tokio::time::timeout_at(overall_provider_deadline, batch_rx.recv()).await {
+            Ok(Some(batch)) => {
+                let mut got_new_provider = false;
+                match batch {
+                    ProbeBatch::Zoko(z_res, z_dub, z_proxy, z_hsub) => {
+                        if z_res.is_some() {
+                            got_new_provider = true;
+                        }
+                        acc.zoko_res = z_res;
+                        acc.zoko_dub = z_dub;
+                        acc.zoko_proxy = z_proxy;
+                        acc.zoko_hsub = z_hsub;
+                    }
+                    ProbeBatch::Hls(_, provs) => {
+                        if !provs.is_empty() {
+                            got_new_provider = true;
+                            acc.combined_hls_provs.extend(provs);
+                        }
+                    }
+                    ProbeBatch::AnimeHeaven(prov) => {
+                        if prov.is_some() {
+                            got_new_provider = true;
+                            acc.animeheaven_prov = prov;
+                        }
+                    }
+                    ProbeBatch::AnimeGg(prov) => {
+                        if prov.is_some() {
+                            got_new_provider = true;
+                            acc.animegg_prov = prov;
+                        }
+                    }
+                    ProbeBatch::ExternalSubs(subs) => {
+                        acc.ext_subs = subs;
+                    }
+                }
+                if got_new_provider {
+                    let snap = acc.assemble_snapshot(identity, episode, is_dub, None);
+                    if !snap.providers.is_empty() && snap.providers.len() != emitted_provider_count {
+                        emitted_provider_count = snap.providers.len();
+                        on_update(snap, true);
+                    }
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    // Emit all discovered providers immediately before running 3-gate subtitle pre-baking so the
+    // UI never waits on subtitle downloads to unlock provider/quality selection!
+    let raw_subs = acc.collect_raw_subtitles(identity, episode, is_dub);
+    if emitted_provider_count == 0 {
+        let pre_snap = acc.assemble_snapshot(identity, episode, is_dub, None);
+        if !pre_snap.providers.is_empty() {
+            on_update(pre_snap, !raw_subs.is_empty());
+        }
+    }
+
+    let verified_subs = if raw_subs.is_empty() {
+        Vec::new()
+    } else {
+        crate::services::subsync::verify_and_prebake_subtitles(
+            &client,
+            identity.anilist_id,
+            episode,
+            raw_subs,
+        )
+        .await
+    };
+
+    acc.assemble_snapshot(identity, episode, is_dub, Some(verified_subs))
+}
+
 /// Zero-prompt multi-alias stream discovery across independent verified providers:
 /// MegaPlay Direct MAL, Vidmoly Direct (9anime), AnimeHeaven Direct, AnimeGG Direct,
 /// ZokoAnime (sub/hsub), MegaPlay Hardsub, and HiAnime.fm.
@@ -1392,337 +2079,8 @@ pub async fn fetch_stream_info_with_identity(
     force_ipv4: bool,
     timeout_secs: u64,
 ) -> StreamInfo {
-    let client = build_http_client(force_ipv4, timeout_secs);
-    let probe_timeout = Duration::from_secs(timeout_secs.clamp(6, 9));
-    let query_title = identity.primary_query();
-    let resolved_mal_id = match identity.mal_id {
-        Some(mid) => Some(mid),
-        None => fetch_mal_id(&client, identity.anilist_id).await,
-    };
-
-    let mal_fut = async {
-        if let Some(mid) = resolved_mal_id {
-            let (mut res, dub_avail) = tokio::join!(
-                fetch_stream_for_mal_with_mode(&client, mid, episode, is_dub),
-                check_mal_dub_available(&client, mid, episode)
-            );
-            if let Ok((ref mut z_info, used_hsub)) = res {
-                let probe_url = z_info
-                    .qualities
-                    .first()
-                    .map(|q| q.url.as_str())
-                    .filter(|u| !u.is_empty())
-                    .or(z_info.master_url.as_deref())
-                    .unwrap_or("");
-                let (ok, needs_proxy) =
-                    probe_hls_segment_health(&client, probe_url, "https://zokoanime.video/").await;
-                if !ok {
-                    return (None, dub_avail, false, false);
-                }
-                for q in &mut z_info.qualities {
-                    q.needs_hls_proxy = needs_proxy;
-                }
-                return (Some(z_info.clone()), dub_avail, needs_proxy, used_hsub);
-            }
-            return (None, dub_avail, false, false);
-        }
-        (None, false, false, false)
-    };
-
-    let megaplay_direct_fut = async {
-        if let Some(mid) = resolved_mal_id {
-            fetch_megaplay_direct_providers(&client, mid, episode, is_dub).await
-        } else {
-            Vec::new()
-        }
-    };
-
-    let (
-        zoko_timeout_res,
-        megaplay_direct_res,
-        nineanime_vidmoly_res,
-        hianime_res,
-        animeheaven_res,
-        animegg_res,
-        ext_subs_res,
-    ) = tokio::join!(
-        tokio::time::timeout(probe_timeout, mal_fut),
-        tokio::time::timeout(probe_timeout, megaplay_direct_fut),
-        tokio::time::timeout(
-            probe_timeout,
-            fetch_9anime_and_vidmoly_providers(&client, identity, episode, is_dub)
-        ),
-        tokio::time::timeout(
-            probe_timeout,
-            fetch_all_hianime_providers_identity(&client, identity, episode, is_dub)
-        ),
-        tokio::time::timeout(
-            probe_timeout,
-            fetch_animeheaven_provider(&client, identity, episode, is_dub)
-        ),
-        tokio::time::timeout(
-            probe_timeout,
-            fetch_animegg_provider(&client, identity, episode, is_dub)
-        ),
-        tokio::time::timeout(
-            Duration::from_secs(6),
-            fetch_external_subtitles(&client, identity.anilist_id, &query_title, episode),
-        )
-    );
-
-    let (zoko_res, zoko_dub, zoko_proxy, zoko_hsub) = zoko_timeout_res.unwrap_or((None, false, false, false));
-    let ext_subs = ext_subs_res.unwrap_or_default();
-    let megaplay_direct_provs = megaplay_direct_res.unwrap_or_default();
-    let nineanime_provs = nineanime_vidmoly_res.unwrap_or_default();
-    let hianime_provs = hianime_res.unwrap_or_default();
-    let animeheaven_prov = animeheaven_res.ok().flatten();
-    let animegg_prov = animegg_res.ok().flatten();
-
-    // Combine MegaPlay Direct, 9anime/Vidmoly, and HiAnime into unified multi-server pool
-    let mut combined_hls_provs: Vec<(StreamInfo, ProviderOption)> = Vec::new();
-    combined_hls_provs.extend(megaplay_direct_provs);
-    combined_hls_provs.extend(nineanime_provs);
-    combined_hls_provs.extend(hianime_provs);
-
-    // Assemble base StreamInfo from the strongest verified source (prefer clean MegaPlay/Vidmoly over Zoko when healthy)
-    let mut info = if let Some((best_hls, _)) = combined_hls_provs.first() {
-        let mut cloned = best_hls.clone();
-        cloned.dub_available = cloned.dub_available || zoko_dub || is_dub;
-        cloned
-    } else if let Some(ref z_info) = zoko_res {
-        let mut cloned = z_info.clone();
-        cloned.dub_available = cloned.dub_available || zoko_dub || is_dub;
-        cloned
-    } else if let Some(ref ah) = animeheaven_prov {
-        StreamInfo {
-            master_url: ah.master_url.clone(),
-            qualities: ah.qualities.clone(),
-            subtitles: vec![SubtitleOption::default_english()],
-            audio_tracks: Vec::new(),
-            providers: Vec::new(),
-            dub_available: is_dub || ah.supports_dub,
-            ladder: None,
-        }
-    } else if let Some(ref agg) = animegg_prov {
-        StreamInfo {
-            master_url: agg.master_url.clone(),
-            qualities: agg.qualities.clone(),
-            subtitles: vec![SubtitleOption::default_english()],
-            audio_tracks: Vec::new(),
-            providers: Vec::new(),
-            dub_available: is_dub || agg.supports_dub,
-            ladder: None,
-        }
-    } else {
-        StreamInfo {
-            master_url: None,
-            qualities: Vec::new(),
-            subtitles: vec![SubtitleOption::default_english()],
-            audio_tracks: Vec::new(),
-            providers: Vec::new(),
-            dub_available: false,
-            ladder: None,
-        }
-    };
-
-    if let Some(ref mut ladder) = info.ladder {
-        ladder.anime_id = identity.anilist_id;
-        ladder.episode = episode;
-        ladder.is_dub = is_dub;
-    }
-
-    // Merge subtitles discovered from Zoko, MegaPlay, and HiAnime providers into unified pool,
-    // preserving mirror URLs and prioritizing StreamNative (0ms) tracks over external ones.
-    let mut existing_idx: HashMap<String, usize> = HashMap::new();
-    for (idx, sub) in info.subtitles.iter().enumerate() {
-        existing_idx.insert(sub.code.clone(), idx);
-    }
-    let mut merge_sub = |sub: SubtitleOption| {
-        if sub.url.is_empty() {
-            return;
-        }
-        if let Some(&idx) = existing_idx.get(&sub.code) {
-            let slot = &mut info.subtitles[idx];
-            if slot.url.is_empty() {
-                *slot = sub;
-            } else if slot.source != SubtitleSource::StreamNative
-                && sub.source == SubtitleSource::StreamNative
-            {
-                let old_url = slot.url.clone();
-                let mut mirrors = sub.mirror_urls.clone();
-                if !old_url.is_empty() && old_url != sub.url && !mirrors.contains(&old_url) {
-                    mirrors.push(old_url);
-                }
-                for m in &slot.mirror_urls {
-                    if m != &sub.url && !mirrors.contains(m) && mirrors.len() < 4 {
-                        mirrors.push(m.clone());
-                    }
-                }
-                *slot = sub;
-                slot.mirror_urls = mirrors;
-            } else {
-                if sub.url != slot.url
-                    && !slot.mirror_urls.contains(&sub.url)
-                    && slot.mirror_urls.len() < 4
-                {
-                    slot.mirror_urls.push(sub.url);
-                }
-                for m in sub.mirror_urls {
-                    if m != slot.url && !slot.mirror_urls.contains(&m) && slot.mirror_urls.len() < 4
-                    {
-                        slot.mirror_urls.push(m);
-                    }
-                }
-            }
-        } else {
-            let idx = info.subtitles.len();
-            existing_idx.insert(sub.code.clone(), idx);
-            info.subtitles.push(sub);
-        }
-    };
-    if let Some(ref z_info) = zoko_res {
-        for sub in &z_info.subtitles {
-            merge_sub(sub.clone());
-        }
-    }
-    for (hi_info, _) in &combined_hls_provs {
-        for sub in &hi_info.subtitles {
-            merge_sub(sub.clone());
-        }
-    }
-    // Merge verified external community subtitles (IMDb-locked Stremio/OpenSubtitles) into pool
-    for ext in ext_subs {
-        merge_sub(ext);
-    }
-
-    // 3-Gate Verified Subtitle Truth Detector:
-    // Live-probes reachability, script authenticity, and <20ms sync-proof against the stream's
-    // 0ms StreamNative anchor — pre-baking passing tracks to 0.000ms and DROPPING any unverified track!
-    let verified_subs = crate::services::subsync::verify_and_prebake_subtitles(
-        &client,
-        identity.anilist_id,
-        episode,
-        info.subtitles,
-    )
-    .await;
-    info.subtitles = verified_subs;
-    SubtitleOption::ensure_none_option_first(&mut info.subtitles);
-
-    let mut all_subtitles = info.subtitles.clone();
-    SubtitleOption::ensure_none_option_first(&mut all_subtitles);
-    let dub_avail = info.dub_available
-        || (!combined_hls_provs.is_empty() && combined_hls_provs.iter().any(|(_, p)| p.supports_dub))
-        || animeheaven_prov.as_ref().is_some_and(|p| p.supports_dub)
-        || animegg_prov.as_ref().is_some_and(|p| p.supports_dub);
-
-    // Build strictly verified provider list — dead or duplicate CDN entries never appear!
-    let mut verified_providers: Vec<ProviderOption> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut seen_stream_keys: HashSet<String> = HashSet::new();
-
-    if let Some(ref z_info) = zoko_res {
-        if let Some(ref m_url) = z_info.master_url {
-            if !m_url.is_empty() && !z_info.qualities.is_empty() {
-                let best_res = z_info.qualities.first().map(|q| q.label.clone());
-                verified_providers.push(ProviderOption {
-                    id: "zoko".to_string(),
-                    name: if zoko_hsub {
-                        "ZokoAnime (Hardsub)".to_string()
-                    } else {
-                        "ZokoAnime".to_string()
-                    },
-                    server_label: if zoko_proxy {
-                        "ZokoAnime Direct (Proxy)".to_string()
-                    } else {
-                        "ZokoAnime Direct".to_string()
-                    },
-                    master_url: Some(m_url.clone()),
-                    qualities: z_info.qualities.clone(),
-                    subtitles: if zoko_hsub {
-                        Vec::new()
-                    } else {
-                        all_subtitles.clone()
-                    },
-                    supports_sub: true,
-                    supports_dub: zoko_dub || dub_avail,
-                    is_verified: true,
-                    verified_res: best_res,
-                    referer: Some("https://zokoanime.video/".to_string()),
-                    needs_hls_proxy: zoko_proxy,
-                    embedded_sub: if zoko_hsub {
-                        EmbeddedSubtitleKind::HardsubEn
-                    } else {
-                        EmbeddedSubtitleKind::None
-                    },
-                });
-                seen_ids.insert("zoko".to_string());
-                seen_stream_keys.insert(normalize_stream_dedup_key(m_url));
-            }
-        }
-    }
-
-    for (hi_info, mut hi_prov) in combined_hls_provs {
-        let Some(ref m_url) = hi_prov.master_url else {
-            continue;
-        };
-        if m_url.is_empty() {
-            continue;
-        }
-        let dedup_key = normalize_stream_dedup_key(m_url);
-        if !seen_ids.insert(hi_prov.id.clone()) || !seen_stream_keys.insert(dedup_key) {
-            continue;
-        }
-        if hi_prov.qualities.is_empty() {
-            hi_prov.qualities = hi_info.qualities.clone();
-        }
-        hi_prov.subtitles = if hi_prov.embedded_sub.has_baked_english() {
-            Vec::new()
-        } else {
-            all_subtitles.clone()
-        };
-        hi_prov.is_verified = true;
-        hi_prov.verified_res = hi_prov.qualities.first().map(|q| q.label.clone());
-        verified_providers.push(hi_prov);
-    }
-
-    if let Some(mut ah_prov) = animeheaven_prov {
-        if ah_prov.master_url.as_deref().is_some_and(|u| !u.is_empty())
-            && seen_ids.insert(ah_prov.id.clone())
-        {
-            ah_prov.subtitles = if ah_prov.embedded_sub.has_baked_english() {
-                Vec::new()
-            } else {
-                all_subtitles.clone()
-            };
-            ah_prov.is_verified = true;
-            verified_providers.push(ah_prov);
-        }
-    }
-
-    if let Some(mut agg_prov) = animegg_prov {
-        if agg_prov.master_url.as_deref().is_some_and(|u| !u.is_empty())
-            && seen_ids.insert(agg_prov.id.clone())
-        {
-            agg_prov.subtitles = if agg_prov.embedded_sub.has_baked_english() {
-                Vec::new()
-            } else {
-                all_subtitles.clone()
-            };
-            agg_prov.is_verified = true;
-            verified_providers.push(agg_prov);
-        }
-    }
-
-    if !verified_providers.is_empty()
-        && verified_providers.iter().all(|p| p.embedded_sub.has_baked_english())
-    {
-        info.subtitles = Vec::new();
-    }
-
-    verified_providers.sort_by_key(|p| provider_rank_priority(&p.id));
-    info.providers = filter_verified_providers(verified_providers);
-    info.dub_available = dub_avail;
-    info
+    fetch_stream_info_progressive(identity, episode, is_dub, force_ipv4, timeout_secs, |_, _| {})
+        .await
 }
 
 async fn check_mal_dub_available(client: &reqwest::Client, mal_id: i64, episode: u32) -> bool {

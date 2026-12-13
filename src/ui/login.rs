@@ -85,9 +85,13 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &Config) {
     state.login_hitboxes.clear();
     let area = frame.area();
     let theme = state.theme();
-    let (pct_x, pct_y) = modal_pct(area);
-    let modal = centered_rect(pct_x, pct_y, area);
-
+    let _pct = modal_pct(area);
+    let modal = crate::state::modal_rect_for(
+        area,
+        &crate::state::Screen::AniListLogin,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, modal);
     frame.render_widget(Block::default(), modal);
 

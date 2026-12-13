@@ -133,8 +133,13 @@ fn current_unix() -> u64 {
 /// Render the centered Split-Bento Watch Session Queue & Saved Playlists Hub (`[Q]`).
 pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     let frame_area = frame.area();
-    let (pct_x, pct_y) = modal_pct(frame_area);
-    let area = centered_rect(pct_x, pct_y, frame_area);
+    let _pct = modal_pct(frame_area);
+    let area = crate::state::modal_rect_for(
+        frame_area,
+        &crate::state::Screen::QueueModal,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();

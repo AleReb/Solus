@@ -474,8 +474,9 @@ pub fn top_bar_shelf_at(data: &HomeData, width: u16, mx: u16) -> Option<Category
 
 /// Render the full home screen (distinct Sprout Poster Gallery vs Savage Command Deck & Bento Wall).
 pub fn render(frame: &mut Frame, state: &mut AppState, categories: &HomeData) {
-    let area = frame.area();
-    state.last_terminal_size = (area.width, area.height);
+    let full = frame.area();
+    state.last_terminal_size = (full.width, full.height);
+    let area = state.screen_area.unwrap_or(full);
     state.home_hero_hitboxes.clear();
     let banner_anime = active_banner_anime(state, categories).or(categories.featured.as_ref());
 
@@ -603,9 +604,16 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, data: &Ho
         ));
     }
 
-    // Always-visible clickable `Help [?]` pill anchored on the far right (Pure Ink & Frame)
+    // Always-visible clickable `Notes` & `[?]` pills anchored on the far right (Pure Ink & Frame)
     right_pills.push((
-        " ? Help [?] ".to_string(),
+        " ❖ Notes ".to_string(),
+        Style::default()
+            .fg(emerald)
+            .add_modifier(Modifier::BOLD),
+        crate::state::HomeTopHit::Notes,
+    ));
+    right_pills.push((
+        " [?] ".to_string(),
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
@@ -2770,13 +2778,22 @@ mod tests {
                 }
                 assert!(!rendered.contains("EXPLORE"), "bottom bar EXPLORE leaked in {:?}", mode);
                 assert!(!rendered.contains("ACTIONS"), "bottom bar ACTIONS leaked in {:?}", mode);
-                assert!(rendered.contains("Help [?]"), "missing Help [?] pill at w={width}");
+                assert!(rendered.contains("[?]"), "missing [?] pill at w={width}");
+                assert!(rendered.contains("Notes"), "missing Notes pill at w={width}");
+                assert!(!rendered.contains("Help [?]"), "Help text should be removed at w={width}");
                 assert!(
                     state
                         .home_top_hitboxes
                         .iter()
                         .any(|(_, h)| *h == crate::state::HomeTopHit::Help),
                     "missing clickable Help hitbox at w={width}"
+                );
+                assert!(
+                    state
+                        .home_top_hitboxes
+                        .iter()
+                        .any(|(_, h)| *h == crate::state::HomeTopHit::Notes),
+                    "missing clickable Notes hitbox at w={width}"
                 );
                 if mode.is_lite() {
                     assert!(
@@ -2831,7 +2848,8 @@ mod tests {
             "missing row 1"
         );
         assert!(rendered.contains("Trending Now"), "missing row 2");
-        assert!(rendered.contains("Help [?]"), "missing top-right Help [?] pill");
+        assert!(rendered.contains("[?]"), "missing top-right [?] pill");
+        assert!(rendered.contains("Notes"), "missing top-right Notes pill");
         assert!(!rendered.contains("ACTIONS"), "bottom command dock should be removed");
         // Verify Pure Ink & Frame: zero colored bg slabs in Top Bar (row 0) and Savage Deck (rows 1..=5)
         for y in 0..=5 {
@@ -3011,7 +3029,9 @@ mod tests {
             row0.push_str(buf[(x, 0)].symbol());
         }
         assert!(row0.contains("✦ Brother"));
-        assert!(row0.contains("Help [?]"));
+        assert!(row0.contains("Notes"));
+        assert!(row0.contains("[?]"));
+        assert!(!row0.contains("Help [?]"));
         assert!(!row0.contains("SOLUSTrending"));
 
         // Non-empty queue renders cleanly in Sprout mode too
@@ -3038,7 +3058,8 @@ mod tests {
         }
         assert!(row0_q.contains("SOLUS · Sprout"));
         assert!(row0_q.contains("◆ 1"));
-        assert!(row0_q.contains("Help [?]"));
+        assert!(row0_q.contains("Notes"));
+        assert!(row0_q.contains("[?]"));
     }
 
     #[test]

@@ -1,7 +1,12 @@
-//! 2-Step Offline Anime Vault Downloader Modal (`Shift+D`):
-//! Step 1: Configure Scope (Current / Range / Unwatched), Resolution, Container (MP4/MKV),
-//! Audio (Sub/Dub), and Embed Subtitles with full keyboard & mouse support.
-//! Step 2: Live Gauge progress bar, speed, and background/cancel controls.
+//! 2-Tab Offline Anime Download Manager & Vault Library (`Shift+D`):
+//! - Tab 1 (`Download & Queue`):
+//!   - Step 1: Configure Scope (Current / Range / Unwatched), Resolution, Container (MP4/MKV),
+//!     Audio (Sub/Dub), and Embed Subtitles with full keyboard & mouse support.
+//!   - Step 2: Live Dual-Bar Progress (Stream Download + Zero-Delay Sync/Mux/Burn-In)
+//!     plus visible Pending Queue (`[c] Clear Queue`, `[x] Cancel Active`).
+//! - Tab 2 (`Offline Library`):
+//!   - Browse all downloaded episodes across every anime in the vault with file sizes,
+//!     `[Enter]` Play Offline directly, and `[x]` / `[Del]` Delete File from disk & DB.
 
 use crate::state::{AppState, DownloadHit, DownloadModalStep};
 use ratatui::{
@@ -14,43 +19,41 @@ use ratatui::{
 
 const DL_QUALITIES: [&str; 4] = ["Best", "1080p", "720p", "480p"];
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+fn format_bytes_human(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else {
+        format!("{:.1} MB", b / MIB)
+    }
 }
 
 pub fn render_download_modal(frame: &mut Frame, state: &mut AppState) {
+    render_download_modal_with_vault(frame, state, None);
+}
+
+pub fn render_download_modal_with_vault(
+    frame: &mut Frame,
+    state: &mut AppState,
+    vault_override: Option<&str>,
+) {
     state.download_hitboxes.clear();
-    let area = {
-        let mut r = centered_rect(72, 72, frame.area());
-        let min_h = 20u16.min(frame.area().height.saturating_sub(2));
-        if r.height < min_h {
-            let y = frame.area().y + frame.area().height.saturating_sub(min_h) / 2;
-            r = Rect::new(r.x, y, r.width, min_h);
-        }
-        r
-    };
+    let area = crate::state::download_modal_rect_for(frame.area(), state.modal_proportion);
+    state.download_modal_rect = Some(area);
     frame.render_widget(Clear, area);
 
     let theme = state.theme();
-    let title = match state.download_modal_step {
-        DownloadModalStep::Configure => " ⬇ OFFLINE ANIME DOWNLOADER (STEP 1/2: CONFIGURE) ",
-        DownloadModalStep::Progress => " ⬇ DOWNLOADING TO VAULT (STEP 2/2: PROGRESS) ",
+    let title = if state.download_modal_tab == 1 {
+        " ⬇ OFFLINE ANIME VAULT · LIBRARY "
+    } else {
+        match state.download_modal_step {
+            DownloadModalStep::Configure if state.selected_anime.is_some() => {
+                " ⬇ OFFLINE ANIME DOWNLOADER (CONFIGURE) "
+            }
+            _ => " ⬇ DOWNLOAD MANAGER & QUEUE ",
+        }
     };
 
     let outer = Block::default()
@@ -71,13 +74,190 @@ pub fn render_download_modal(frame: &mut Frame, state: &mut AppState) {
         return;
     }
 
-    match state.download_modal_step {
-        DownloadModalStep::Configure => render_configure_step(frame, inner, state),
-        DownloadModalStep::Progress => render_progress_step(frame, inner, state),
+    let tab_area = Rect::new(inner.x, inner.y, inner.width, 1);
+    let body_area = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+
+    let q_count = state.download_queue.len() + usize::from(state.active_download.is_some());
+    let lib_count = state.offline_library_present().len();
+    let t0_active = state.download_modal_tab == 0;
+    let t0 = if t0_active {
+        format!("[1] Download & Queue ({q_count})")
+    } else {
+        format!(" 1  Download & Queue ({q_count}) ")
+    };
+    let t1 = if !t0_active {
+        format!("[2] Offline Library ({lib_count})")
+    } else {
+        format!(" 2  Offline Library ({lib_count}) ")
+    };
+
+    // Register clickable hitboxes for the two top tabs
+    let half_w = tab_area.width / 2;
+    state.download_hitboxes.push((
+        Rect::new(tab_area.x, tab_area.y, half_w, 1),
+        DownloadHit::Tab(0),
+    ));
+    state.download_hitboxes.push((
+        Rect::new(tab_area.x + half_w, tab_area.y, tab_area.width.saturating_sub(half_w), 1),
+        DownloadHit::Tab(1),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                t0,
+                Style::default()
+                    .fg(if t0_active { theme.primary } else { theme.text_dim })
+                    .add_modifier(if t0_active { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                t1,
+                Style::default()
+                    .fg(if !t0_active { theme.primary } else { theme.text_dim })
+                    .add_modifier(if !t0_active { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled("   [Tab] Switch", Style::default().fg(theme.text_dim)),
+        ]))
+        .alignment(Alignment::Center),
+        tab_area,
+    );
+
+    if state.download_modal_tab == 1 {
+        render_offline_library_tab(frame, body_area, state);
+    } else if state.download_modal_step == DownloadModalStep::Configure
+        && state.selected_anime.is_some()
+    {
+        render_configure_step(frame, body_area, state, vault_override);
+    } else {
+        render_progress_step(frame, body_area, state);
     }
 }
 
-fn render_configure_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
+fn render_offline_library_tab(frame: &mut Frame, inner: Rect, state: &mut AppState) {
+    let theme = state.theme();
+    let emerald = Color::Rgb(52, 211, 153);
+    let entries: Vec<(i64, String, u32, String, u64)> = state
+        .offline_library_present()
+        .into_iter()
+        .map(|e| {
+            let sz = std::fs::metadata(&e.file_path)
+                .map(|m| m.len())
+                .unwrap_or_else(|_| e.file_size.max(0) as u64);
+            (e.anime_id, e.anime_title.clone(), e.episode, e.file_path.clone(), sz)
+        })
+        .collect();
+    let total_bytes: u64 = state.offline_library_total_bytes();
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .horizontal_margin(2)
+        .vertical_margin(1)
+        .constraints([
+            Constraint::Length(1), // 0: Vault summary
+            Constraint::Min(4),    // 1: Scrollable offline list
+            Constraint::Length(1), // 2: Footer hints
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Vault: ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                format!("{} episode(s) ready", entries.len()),
+                Style::default().fg(emerald).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                format_bytes_human(total_bytes),
+                Style::default().fg(theme.secondary),
+            ),
+        ])),
+        rows[0],
+    );
+
+    if entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No offline episodes downloaded yet.\nOpen any anime and press [Shift+D] (or press [Tab] to configure a download).",
+            )
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(theme.text_dim)),
+            rows[1],
+        );
+    } else {
+        let cur = state.download_library_cursor.min(entries.len().saturating_sub(1));
+        let vis_h = rows[1].height as usize;
+        let scroll = if cur >= vis_h { cur + 1 - vis_h } else { 0 };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (row_offset, (idx, (_aid, title, ep, _path, sz))) in
+            entries.iter().enumerate().skip(scroll).take(vis_h).enumerate()
+        {
+            let sel = idx == cur;
+            let row_y = rows[1].y.saturating_add(row_offset as u16);
+            if row_y < rows[1].bottom() {
+                state.download_hitboxes.push((
+                    Rect::new(rows[1].x, row_y, rows[1].width, 1),
+                    DownloadHit::LibraryItem(idx),
+                ));
+            }
+            let size_lbl = format_bytes_human(*sz);
+            let label = format!("{title} · Ep {ep:02}");
+            let max_name = rows[1].width.saturating_sub(24) as usize;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if sel { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if sel { theme.primary } else { theme.text_dim })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "[OK] ",
+                    Style::default().fg(emerald).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    crate::ui::bidi::truncate_to_width(&label, max_name),
+                    Style::default()
+                        .fg(if sel { theme.primary } else { theme.text })
+                        .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(format!("  ({size_lbl})"), Style::default().fg(theme.text_dim)),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), rows[1]);
+    }
+
+    state
+        .download_hitboxes
+        .push((rows[2], DownloadHit::Close));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("[Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled("Play Offline · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[x] ", Style::default().fg(Color::Rgb(248, 113, 113)).add_modifier(Modifier::BOLD)),
+            Span::styled("Delete File · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Queue · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Close", Style::default().fg(theme.text_dim)),
+        ]))
+        .alignment(Alignment::Center),
+        rows[2],
+    );
+}
+
+fn render_configure_step(
+    frame: &mut Frame,
+    inner: Rect,
+    state: &mut AppState,
+    vault_override: Option<&str>,
+) {
     let theme = state.theme();
     let emerald = Color::Rgb(52, 211, 153);
     let anime_title = state
@@ -220,7 +400,7 @@ fn render_configure_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
     )));
     frame.render_widget(Paragraph::new(opt_lines), rows[1]);
 
-    let dest = crate::services::downloader::get_vault_dir(&anime_title);
+    let dest = crate::services::downloader::get_vault_dir_with_override(&anime_title, vault_override);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("Save to: ", Style::default().fg(theme.text_dim)),
@@ -239,10 +419,12 @@ fn render_configure_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
             Span::styled("Move · ", Style::default().fg(theme.text_dim)),
             Span::styled("[←/→] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
             Span::styled("Change · ", Style::default().fg(theme.text_dim)),
-            Span::styled("[Enter / Click] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
+            Span::styled("[Enter] ", Style::default().fg(emerald).add_modifier(Modifier::BOLD)),
             Span::styled("Start · ", Style::default().fg(theme.text_dim)),
+            Span::styled("[Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled("Library · ", Style::default().fg(theme.text_dim)),
             Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("Cancel", Style::default().fg(theme.text_dim)),
+            Span::styled("Close", Style::default().fg(theme.text_dim)),
         ]))
         .alignment(Alignment::Center),
         rows[3],
@@ -253,7 +435,40 @@ fn render_progress_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
     let theme = state.theme();
     let emerald = Color::Rgb(52, 211, 153);
     let amber = Color::Rgb(241, 250, 140);
+    let danger = Color::Rgb(248, 113, 113);
     let cyan = theme.secondary;
+
+    if state.active_download.is_none() && state.download_queue.is_empty() {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .horizontal_margin(2)
+            .vertical_margin(1)
+            .constraints([Constraint::Min(4), Constraint::Length(1)])
+            .split(inner);
+        frame.render_widget(
+            Paragraph::new(
+                "No active or queued downloads.\nOpen any anime and press [Shift+D] to configure a download, or press [Tab] to browse your Offline Library.",
+            )
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(theme.text_dim)),
+            rows[0],
+        );
+        state
+            .download_hitboxes
+            .push((rows[1], DownloadHit::Close));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("[Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled("Offline Library · ", Style::default().fg(theme.text_dim)),
+                Span::styled("[Esc] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled("Close", Style::default().fg(theme.text_dim)),
+            ]))
+            .alignment(Alignment::Center),
+            rows[1],
+        );
+        return;
+    }
 
     let (ep_label, stage, dl_pct, dl_detail, proc_pct, proc_detail, needs_processing, sub_summary) =
         if let Some(ref dl) = state.active_download {
@@ -301,7 +516,7 @@ fn render_progress_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
             Constraint::Length(if compact { 0 } else { 1 }), // 3: Spacer
             Constraint::Length(1),                           // 4: Bar 2 header
             Constraint::Length(3),                           // 5: Bar 2 Gauge (0..100%)
-            Constraint::Min(1),                              // 6: Clean vault + bg notice
+            Constraint::Min(2),                              // 6: Pending Queue / staging notice
             Constraint::Length(1),                           // 7: Footer hint
         ])
         .split(inner);
@@ -486,31 +701,96 @@ fn render_progress_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
         ));
     frame.render_widget(proc_gauge, rows[5]);
 
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                "Staging: isolated temp workspace — vault receives only the single finished video.",
-                Style::default().fg(theme.text_dim),
-            )),
-            Line::from(Span::styled(
-                "Downloads continue safely in the background if you close this modal.",
-                Style::default().fg(theme.text_dim),
-            )),
-        ])
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: true }),
-        rows[6],
-    );
+    // ── Pending Queue or Clean Staging Notice ─────────────────────────────────
+    if !state.download_queue.is_empty() {
+        let mut q_lines: Vec<Line<'static>> = Vec::new();
+        q_lines.push(Line::from(vec![
+            Span::styled(
+                format!("Pending Queue ({}) ", state.download_queue.len()),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("— [c] Clear Queue", Style::default().fg(theme.text_dim)),
+        ]));
+        let max_rows = rows[6].height.saturating_sub(1) as usize;
+        for (qi, item) in state.download_queue.iter().take(max_rows.min(4)).enumerate() {
+            let label = format!("{} · Ep {:02}", item.anime.display_title(), item.episode);
+            q_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  [WAIT #{}] ", qi + 1),
+                    Style::default().fg(amber).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    crate::ui::bidi::truncate_to_width(
+                        &label,
+                        rows[6].width.saturating_sub(14) as usize,
+                    ),
+                    Style::default().fg(theme.text),
+                ),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(q_lines), rows[6]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "Staging: isolated temp workspace — vault receives only the single finished video.",
+                    Style::default().fg(theme.text_dim),
+                )),
+                Line::from(Span::styled(
+                    "Downloads continue safely in the background if you close this modal.",
+                    Style::default().fg(theme.text_dim),
+                )),
+            ])
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+            rows[6],
+        );
+    }
+
+    // Footer action hints + clickable hitboxes
+    let mut footer_spans: Vec<Span<'static>> = Vec::new();
+    let mut hit_x = rows[7].x;
+    if state.active_download.is_some() {
+        footer_spans.push(Span::styled(
+            "[x] ",
+            Style::default().fg(danger).add_modifier(Modifier::BOLD),
+        ));
+        footer_spans.push(Span::styled("Cancel Active · ", Style::default().fg(theme.text_dim)));
+        state.download_hitboxes.push((
+            Rect::new(hit_x, rows[7].y, 20.min(rows[7].width), 1),
+            DownloadHit::CancelActive,
+        ));
+        hit_x = hit_x.saturating_add(20);
+    }
+    if !state.download_queue.is_empty() {
+        footer_spans.push(Span::styled(
+            "[c] ",
+            Style::default().fg(amber).add_modifier(Modifier::BOLD),
+        ));
+        footer_spans.push(Span::styled("Clear Queue · ", Style::default().fg(theme.text_dim)));
+        state.download_hitboxes.push((
+            Rect::new(hit_x, rows[7].y, 18.min(rows[7].bottom().saturating_sub(rows[7].y) + 18), 1),
+            DownloadHit::ClearQueue,
+        ));
+    }
+    footer_spans.push(Span::styled(
+        "[Tab] ",
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+    ));
+    footer_spans.push(Span::styled("Library · ", Style::default().fg(theme.text_dim)));
+    footer_spans.push(Span::styled(
+        "[Esc] ",
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+    ));
+    footer_spans.push(Span::styled("Run in Background", Style::default().fg(theme.text_dim)));
 
     state
         .download_hitboxes
         .push((rows[7], DownloadHit::Close));
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("[Esc / Enter / Click] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("Run in Background", Style::default().fg(theme.text_dim)),
-        ]))
-        .alignment(Alignment::Center),
+        Paragraph::new(Line::from(footer_spans)).alignment(Alignment::Center),
         rows[7],
     );
 }
@@ -518,7 +798,9 @@ fn render_progress_step(frame: &mut Frame, inner: Rect, state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ActiveDownloadState, DownloadModalStep, DownloadStage};
+    use crate::db::cache::Anime;
+    use crate::db::user::OfflineLibraryEntry;
+    use crate::state::{ActiveDownloadState, DownloadModalStep, DownloadStage, QueuedDownloadItem, SubEmbedMode};
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
@@ -552,6 +834,77 @@ mod tests {
             assert!(full.contains("100.0%"), "missing Bar 1 100.0% at {w}x{h}");
             assert!(full.contains("2. Hardsub Burn-In"), "missing Bar 2 header at {w}x{h}");
             assert!(full.contains("42.5%"), "missing Bar 2 42.5% at {w}x{h}");
+            assert!(full.contains("Download & Queue"), "missing tab 1 header at {w}x{h}");
+            assert!(full.contains("Offline Library"), "missing tab 2 header at {w}x{h}");
         }
+    }
+
+    #[test]
+    fn test_pending_queue_and_offline_library_tab_render() {
+        let mut state = AppState::new();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        state.download_modal_step = DownloadModalStep::Progress;
+        state.active_download = Some(ActiveDownloadState {
+            anime_id: 42,
+            episode: 1,
+            stage: DownloadStage::Downloading,
+            dl_pct: 35.0,
+            dl_detail: "4.2 MiB/s".to_string(),
+            proc_pct: 0.0,
+            proc_detail: String::new(),
+            needs_processing: false,
+            sub_summary: "No Subtitles".to_string(),
+        });
+        state.download_queue.push_back(QueuedDownloadItem {
+            anime: Anime {
+                id: 42,
+                title_romaji: "Frieren".to_string(),
+                title_english: Some("Frieren: Beyond Journey's End".to_string()),
+                ..Default::default()
+            },
+            episode: 2,
+            target_height: Some(1080),
+            embed_mode: SubEmbedMode::SoftMux,
+            use_dub: false,
+            container_ext: "mp4".to_string(),
+        });
+        state.offline_library.push(OfflineLibraryEntry {
+            anime_id: 42,
+            anime_title: "Frieren: Beyond Journey's End".to_string(),
+            episode: 1,
+            file_path: tmp.path().to_string_lossy().into_owned(),
+            file_size: 2 * 1024 * 1024,
+            downloaded_at: 1_700_000_000,
+        });
+
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Tab 0 shows Pending Queue
+        state.download_modal_tab = 0;
+        terminal.draw(|f| render_download_modal(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let tab0: String = (0..32)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tab0.contains("Pending Queue (1)"));
+        assert!(tab0.contains("[WAIT #1]"));
+        assert!(tab0.contains("Ep 02"));
+
+        // Tab 1 shows Offline Library entry with size
+        state.download_modal_tab = 1;
+        terminal.draw(|f| render_download_modal(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let tab1: String = (0..32)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tab1.contains("Offline Library (1)"));
+        assert!(tab1.contains("Frieren"));
+        assert!(tab1.contains("2.0 MB"));
+        assert!(tab1.contains("Play Offline"));
     }
 }

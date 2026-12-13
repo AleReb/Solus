@@ -163,6 +163,10 @@ pub struct DeviceProfile {
 
 #[allow(dead_code)]
 impl DeviceProfile {
+    pub fn has_any_hw_decode(&self) -> bool {
+        self.hw_av1_decode || self.hw_vp9_decode || self.hw_hevc_decode
+    }
+
     pub fn decode_summary(&self) -> String {
         let mut caps = Vec::new();
         if self.hw_av1_decode {
@@ -204,6 +208,7 @@ pub struct PlayerCapabilities {
     pub has_d3d11: bool,
     pub has_opengl: bool,
     pub has_wayland_app_id: bool,
+    pub has_vd_queue: bool,
 }
 
 #[allow(dead_code)]
@@ -221,6 +226,7 @@ impl PlayerCapabilities {
             has_d3d11: cfg!(target_os = "windows"),
             has_opengl: true,
             has_wayland_app_id: false,
+            has_vd_queue: false,
         }
     }
 
@@ -244,9 +250,16 @@ impl PlayerCapabilities {
     pub fn resolve_gpu_api_for_os(&self, dev: &DeviceProfile, is_linux: bool) -> &'static str {
         match dev.recommended_gpu_api {
             "d3d11" if self.has_d3d11 => "d3d11",
+            "opengl" if self.has_opengl => "opengl",
             "vulkan" if self.has_vulkan => "vulkan",
             "auto" => "auto",
-            _ if is_linux => "auto",
+            _ if is_linux => {
+                if self.has_opengl {
+                    "opengl"
+                } else {
+                    "auto"
+                }
+            }
             _ if self.has_vulkan => "vulkan",
             _ if self.has_d3d11 => "d3d11",
             _ => "auto",
@@ -488,11 +501,21 @@ pub fn parse_linux_profile(
             va.lines()
                 .any(|l| l.contains(needle) && l.contains("VAEntrypointVLD"))
         };
-        (
-            has_va_profile("VAProfileAV1") || classify_gpu_av1_support(&lower, vendor),
-            has_va_profile("VAProfileVP9") || vendor != GpuVendor::Unknown,
-            has_va_profile("VAProfileHEVC") || vendor != GpuVendor::Unknown,
-        )
+        if vendor == GpuVendor::Apple {
+            (
+                has_va_profile("VAProfileAV1"),
+                has_va_profile("VAProfileVP9"),
+                has_va_profile("VAProfileHEVC"),
+            )
+        } else {
+            (
+                has_va_profile("VAProfileAV1") || classify_gpu_av1_support(&lower, vendor),
+                has_va_profile("VAProfileVP9") || vendor != GpuVendor::Unknown,
+                has_va_profile("VAProfileHEVC") || vendor != GpuVendor::Unknown,
+            )
+        }
+    } else if vendor == GpuVendor::Apple {
+        (false, false, false)
     } else {
         (
             classify_gpu_av1_support(&lower, vendor),
@@ -502,15 +525,27 @@ pub fn parse_linux_profile(
     };
 
     let (hwdec, gpu_api) = match vendor {
-        GpuVendor::Nvidia => ("nvdec", "vulkan"),
-        GpuVendor::Amd | GpuVendor::Intel => ("vaapi", "vulkan"),
-        _ => ("auto-safe", "auto"),
+        GpuVendor::Nvidia => ("nvdec,vulkan,vaapi,auto-safe", "vulkan"),
+        GpuVendor::Amd | GpuVendor::Intel => ("vaapi,vulkan,auto-safe", "vulkan"),
+        GpuVendor::Apple => {
+            if hw_av1 || hw_vp9 || hw_hevc {
+                // On Asahi Linux (Apple AVD + asahi-va-driver), Vulkan DMABUF import
+                // misreads the NV12/P010 UV chroma plane offset (green/magenta shifted
+                // colors), whereas OpenGL uses zero-copy EGL DMABUF interop cleanly
+                // for 8-bit SDR and 10-bit HDR alike.
+                ("vaapi,auto-safe", "opengl")
+            } else {
+                ("auto-safe", "vulkan")
+            }
+        }
+        GpuVendor::Unknown => ("auto-safe", "auto"),
     };
 
     let default_gpu_label = match vendor {
         GpuVendor::Nvidia => "NVIDIA GPU",
         GpuVendor::Amd => "AMD Radeon GPU",
         GpuVendor::Intel => "Intel Graphics",
+        GpuVendor::Apple => "Apple Silicon (Asahi AGX)",
         _ => "Linux GPU",
     };
 
@@ -572,6 +607,7 @@ pub fn parse_mpv_capabilities(
         has_d3d11: has_word(gpu_api_help, "d3d11"),
         has_opengl: has_word(gpu_api_help, "opengl"),
         has_wayland_app_id: has_opt("--wayland-app-id"),
+        has_vd_queue: has_opt("--vd-queue-enable"),
     }
 }
 
@@ -669,7 +705,15 @@ fn probe_device_profile_uncached() -> DeviceProfile {
 
     #[cfg(target_os = "linux")]
     {
-        let vainfo_out = run_cmd_stdout("vainfo", &[]);
+        let mut vainfo_out = run_cmd_stdout("vainfo", &[]);
+        // If a V4L2-Request / Asahi VA-API driver exists on disk but `vainfo` isn't installed,
+        // synthesize VP9/HEVC readiness so Apple AVD hardware decode activates automatically.
+        if vainfo_out.is_none() && linux_has_asahi_va_driver() {
+            vainfo_out = Some(
+                "VAProfileVP9Profile0 : VAEntrypointVLD\nVAProfileHEVCMain : VAEntrypointVLD\n"
+                    .to_string(),
+            );
+        }
         let drm_vendor = (0..4).find_map(|i| {
             std::fs::read_to_string(format!("/sys/class/drm/card{i}/device/vendor")).ok()
         });
@@ -686,6 +730,17 @@ fn probe_device_profile_uncached() -> DeviceProfile {
                         .and_then(|l| l.split(": ").nth(1))
                         .map(|s| s.trim().to_string())
                 })
+            })
+            .or_else(|| {
+                let model = std::fs::read_to_string("/proc/device-tree/model")
+                    .ok()
+                    .map(|s| s.trim_matches('\0').trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let is_asahi = (0..4).any(|i| {
+                    std::fs::read_to_string(format!("/sys/class/drm/card{i}/device/uevent"))
+                        .is_ok_and(|u| u.contains("DRIVER=asahi"))
+                });
+                resolve_asahi_device_tree_name(model.as_deref(), is_asahi)
             });
         let mem_bytes = std::fs::read_to_string("/proc/meminfo").ok().and_then(|txt| {
             txt.lines().find_map(|l| {
@@ -706,10 +761,8 @@ fn probe_device_profile_uncached() -> DeviceProfile {
             .flatten()
             .flatten()
             .any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with("BAT")
+                let name = e.file_name().to_string_lossy().to_ascii_uppercase();
+                name.starts_with("BAT") || name.contains("BATTERY")
             });
         parse_linux_profile(
             vainfo_out.as_deref(),
@@ -737,6 +790,94 @@ fn probe_device_profile_uncached() -> DeviceProfile {
             is_laptop_or_handheld: false,
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn resolve_asahi_device_tree_name(model: Option<&str>, is_asahi: bool) -> Option<String> {
+    let clean = model
+        .map(|s| s.trim_matches('\0').trim())
+        .filter(|s| !s.is_empty());
+    match (clean, is_asahi) {
+        (Some(m), true) => Some(format!("{m} (Asahi AGX)")),
+        (Some(m), false) => Some(m.to_string()),
+        (None, true) => Some("Apple Silicon GPU (Asahi AGX)".to_string()),
+        (None, false) => None,
+    }
+}
+
+#[allow(dead_code)]
+pub fn parse_linux_sysfs_power_thermal(
+    ac_online: Option<&str>,
+    bat_status: Option<&str>,
+    bat_capacity: Option<&str>,
+    temps_millic: &[i64],
+    platform_profile: Option<&str>,
+) -> PowerThermalSnapshot {
+    let pct = bat_capacity
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|p| p.min(100));
+    let on_battery = if let Some(st) = bat_status {
+        let lower = st.trim().to_ascii_lowercase();
+        if lower == "discharging" {
+            true
+        } else if lower == "charging" || lower == "full" || lower == "not charging" {
+            false
+        } else {
+            ac_online.is_some_and(|v| v.trim() == "0")
+        }
+    } else {
+        ac_online.is_some_and(|v| v.trim() == "0")
+    };
+    let battery_saver = platform_profile
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("low-power"));
+    let max_c = temps_millic
+        .iter()
+        .filter_map(|&mc| {
+            let c = mc as f32 / 1000.0;
+            if (10.0..=125.0).contains(&c) {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .fold(None::<f32>, |acc, c| Some(acc.map_or(c, |prev| prev.max(c))));
+    let thermal_level = match max_c {
+        Some(c) if c >= 92.0 => ThermalLevel::Critical,
+        Some(c) if c >= 80.0 => ThermalLevel::Serious,
+        Some(c) if c >= 68.0 => ThermalLevel::Fair,
+        _ => ThermalLevel::Nominal,
+    };
+    PowerThermalSnapshot {
+        on_battery,
+        battery_pct: pct,
+        battery_saver,
+        temp_celsius: max_c,
+        thermal_level,
+    }
+}
+
+#[allow(dead_code)]
+fn has_asahi_va_driver_in_dirs(dirs: &[std::path::PathBuf]) -> bool {
+    const NAMES: [&str; 2] = ["asahi_drv_video.so", "v4l2_request_drv_video.so"];
+    dirs.iter()
+        .any(|dir| NAMES.iter().any(|name| dir.join(name).exists()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_asahi_va_driver() -> bool {
+    let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("LIBVA_DRIVERS_PATH") {
+        dirs.extend(std::env::split_paths(&custom));
+    }
+    for std_dir in [
+        "/usr/lib/dri",
+        "/usr/lib64/dri",
+        "/usr/lib/aarch64-linux-gnu/dri",
+        "/usr/lib/x86_64-linux-gnu/dri",
+    ] {
+        dirs.push(std::path::PathBuf::from(std_dir));
+    }
+    has_asahi_va_driver_in_dirs(&dirs)
 }
 
 fn probe_player_capabilities_uncached() -> PlayerCapabilities {
@@ -786,7 +927,69 @@ pub fn sample_power_thermal() -> PowerThermalSnapshot {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut ac_online = None;
+        let mut bat_status = None;
+        let mut bat_cap = None;
+        if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let upper = name.to_ascii_uppercase();
+                let base = entry.path();
+                if upper.starts_with("AC")
+                    || upper.starts_with("ADP")
+                    || upper.ends_with("-AC")
+                    || upper == "AC"
+                {
+                    if let Ok(v) = std::fs::read_to_string(base.join("online")) {
+                        ac_online = Some(v);
+                    }
+                } else if (upper.starts_with("BAT") || upper.contains("BATTERY"))
+                    && bat_cap.is_none()
+                {
+                    bat_status = std::fs::read_to_string(base.join("status")).ok();
+                    bat_cap = std::fs::read_to_string(base.join("capacity")).ok();
+                }
+            }
+        }
+        let mut temps = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+            for entry in rd.flatten() {
+                if let Ok(raw) = std::fs::read_to_string(entry.path().join("temp")) {
+                    if let Ok(millic) = raw.trim().parse::<i64>() {
+                        temps.push(millic);
+                    }
+                }
+            }
+        }
+        if let Ok(hw_rd) = std::fs::read_dir("/sys/class/hwmon") {
+            for hw in hw_rd.flatten() {
+                if let Ok(f_rd) = std::fs::read_dir(hw.path()) {
+                    for f in f_rd.flatten() {
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with("temp") && fname.ends_with("_input") {
+                            if let Ok(raw) = std::fs::read_to_string(f.path()) {
+                                if let Ok(millic) = raw.trim().parse::<i64>() {
+                                    temps.push(millic);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let plat = std::fs::read_to_string("/sys/firmware/acpi/platform_profile").ok();
+        parse_linux_sysfs_power_thermal(
+            ac_online.as_deref(),
+            bat_status.as_deref(),
+            bat_cap.as_deref(),
+            &temps,
+            plat.as_deref(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         PowerThermalSnapshot::default()
     }
@@ -873,15 +1076,57 @@ mod tests {
             has_d3d11: false,
             has_opengl: true,
             has_wayland_app_id: true,
+            has_vd_queue: true,
         };
-        let asahi_dev = parse_linux_profile(None, None, Some("Apple GPU"), true, None, true);
-        assert_eq!(caps_with_vk.resolve_gpu_api_for_os(&asahi_dev, true), "auto");
+        let asahi_no_avd = parse_linux_profile(None, None, Some("Apple GPU"), true, None, true);
+        assert_eq!(caps_with_vk.resolve_gpu_api_for_os(&asahi_no_avd, true), "vulkan");
+
+        let asahi_avd = parse_linux_profile(
+            Some("VAProfileHEVCMain : VAEntrypointVLD\nVAProfileVP9Profile0 : VAEntrypointVLD\n"),
+            None,
+            Some("Apple MacBook Air (Asahi AGX)"),
+            true,
+            Some(16 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert_eq!(asahi_avd.gpu_vendor, GpuVendor::Apple);
+        assert_eq!(asahi_avd.recommended_hwdec, "vaapi,auto-safe");
+        assert_eq!(asahi_avd.recommended_gpu_api, "opengl");
+        assert_eq!(caps_with_vk.resolve_gpu_api_for_os(&asahi_avd, true), "opengl");
 
         let mut caps_no_vk = caps_with_vk.clone();
         caps_no_vk.has_vulkan = false;
         let amd_dev = parse_linux_profile(None, Some("0x1002"), Some("Radeon"), true, None, false);
-        assert_eq!(caps_no_vk.resolve_gpu_api_for_os(&amd_dev, true), "auto");
+        assert_eq!(caps_no_vk.resolve_gpu_api_for_os(&amd_dev, true), "opengl");
         assert_eq!(caps_with_vk.resolve_gpu_api_for_os(&amd_dev, true), "vulkan");
+    }
+
+    #[test]
+    fn test_has_asahi_va_driver_in_dirs_multi_distro() {
+        let base = std::env::temp_dir().join(format!(
+            "solus_dri_probe_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let arch_dir = base.join("usr/lib/dri");
+        let fedora_dir = base.join("usr/lib64/dri");
+        let debian_dir = base.join("usr/lib/aarch64-linux-gnu/dri");
+        std::fs::create_dir_all(&arch_dir).unwrap();
+        std::fs::create_dir_all(&fedora_dir).unwrap();
+        std::fs::create_dir_all(&debian_dir).unwrap();
+
+        let all_dirs = [arch_dir.clone(), fedora_dir.clone(), debian_dir.clone()];
+        assert!(!has_asahi_va_driver_in_dirs(&all_dirs));
+
+        let fedora_so = fedora_dir.join("asahi_drv_video.so");
+        std::fs::write(&fedora_so, b"").unwrap();
+        assert!(has_asahi_va_driver_in_dirs(&all_dirs));
+        std::fs::remove_file(&fedora_so).unwrap();
+
+        let debian_so = debian_dir.join("v4l2_request_drv_video.so");
+        std::fs::write(&debian_so, b"").unwrap();
+        assert!(has_asahi_va_driver_in_dirs(&all_dirs));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -892,5 +1137,40 @@ mod tests {
         ];
         assert!(has_gpu_context_init_error(&logs));
         assert!(!has_gpu_context_init_error(&["VO: [gpu-next] 1920x1080".to_string()]));
+    }
+
+    #[test]
+    fn test_asahi_device_tree_and_linux_power_thermal_parsing() {
+        let dt_name = resolve_asahi_device_tree_name(
+            Some("Apple MacBook Air (13-inch, M2, 2022)\0"),
+            true,
+        );
+        assert_eq!(
+            dt_name.as_deref(),
+            Some("Apple MacBook Air (13-inch, M2, 2022) (Asahi AGX)")
+        );
+        let prof = parse_linux_profile(
+            Some("VAProfileH264Main : VAEntrypointVLD\nVAProfileHEVCMain : VAEntrypointVLD\n"),
+            None,
+            dt_name.as_deref(),
+            true,
+            Some(16 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert_eq!(prof.gpu_vendor, GpuVendor::Apple);
+        assert_eq!(prof.recommended_hwdec, "vaapi,auto-safe");
+        assert_eq!(prof.recommended_gpu_api, "opengl");
+
+        let snap = parse_linux_sysfs_power_thermal(
+            Some("0"),
+            Some("Discharging\n"),
+            Some("74\n"),
+            &[46_500, 71_000],
+            None,
+        );
+        assert!(snap.on_battery);
+        assert_eq!(snap.battery_pct, Some(74));
+        assert_eq!(snap.thermal_level, ThermalLevel::Fair);
+        assert!((snap.temp_celsius.unwrap() - 71.0).abs() < 0.01);
     }
 }

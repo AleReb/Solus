@@ -114,6 +114,120 @@ pub fn scale_to_frame_contain(
     image::DynamicImage::ImageRgba8(canvas)
 }
 
+static ACTIVE_THUMBNAIL_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_active_thumbnail_style(style: crate::config::ThumbnailStyle) {
+    ACTIVE_THUMBNAIL_STYLE.store(style.index() as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn active_thumbnail_style() -> crate::config::ThumbnailStyle {
+    crate::config::ThumbnailStyle::from_idx(
+        ACTIVE_THUMBNAIL_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize,
+    )
+}
+
+/// Apply user-selected `ThumbnailStyle` filter to an anime cover/thumbnail before protocol upload.
+pub fn apply_thumbnail_style(
+    img: image::DynamicImage,
+    style: crate::config::ThumbnailStyle,
+) -> image::DynamicImage {
+    use crate::config::ThumbnailStyle;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return img;
+    }
+    match style {
+        ThumbnailStyle::FullHd | ThumbnailStyle::ClassicHalfblock => img,
+        ThumbnailStyle::RetroCrisp => {
+            let sw = (w / 3).clamp(32, 160);
+            let sh = ((h as u64 * sw as u64) / w.max(1) as u64).max(1) as u32;
+            let tiny = img.resize_exact(sw, sh, image::imageops::FilterType::Triangle);
+            tiny.resize_exact(w, h, image::imageops::FilterType::Nearest)
+        }
+        ThumbnailStyle::RetroLoFi => {
+            let sw = (w / 6).clamp(24, 96);
+            let sh = ((h as u64 * sw as u64) / w.max(1) as u64).max(1) as u32;
+            let tiny = img.resize_exact(sw, sh, image::imageops::FilterType::Triangle);
+            tiny.resize_exact(w, h, image::imageops::FilterType::Nearest)
+        }
+    }
+}
+
+/// Compute a centered sub-`Rect` inside `area` matching `img_w:img_h` under cell pixel size `font_size`.
+pub fn fit_centered_rect(area: Rect, img_w: u32, img_h: u32, font_size: (u16, u16)) -> Rect {
+    if area.width == 0 || area.height == 0 || img_w == 0 || img_h == 0 {
+        return area;
+    }
+    let fw = font_size.0.max(1) as f64;
+    let fh = font_size.1.max(1) as f64;
+    let box_w = area.width as f64 * fw;
+    let box_h = area.height as f64 * fh;
+    let img_aspect = img_w as f64 / img_h as f64;
+    let box_aspect = box_w / box_h.max(1.0);
+    let (fit_w, fit_h) = if box_aspect > img_aspect {
+        let h = area.height;
+        let w = ((box_h * img_aspect) / fw).round().clamp(1.0, area.width as f64) as u16;
+        (w, h)
+    } else {
+        let w = area.width;
+        let h = ((box_w / img_aspect) / fh).round().clamp(1.0, area.height as f64) as u16;
+        (w, h)
+    };
+    let x = area.x + area.width.saturating_sub(fit_w) / 2;
+    let y = area.y + area.height.saturating_sub(fit_h) / 2;
+    Rect::new(x, y, fit_w, fit_h)
+}
+
+/// Render an embedded PNG/JPG screenshot cleanly inside `area` (preserving aspect ratio)
+/// using the active terminal graphics protocol (Kitty / iTerm2 / Halfblocks).
+pub fn render_embedded_image_preview(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    cache_id: &str,
+    bytes: &'static [u8],
+    state: &mut crate::state::AppState,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if !state.update_preview_raw.contains_key(cache_id) {
+        if let Ok(decoded) = image::load_from_memory(bytes) {
+            state.update_preview_raw.insert(cache_id.to_string(), decoded);
+        } else {
+            return;
+        }
+    }
+
+    let (fit_rect, font_size) = match (state.picker, state.update_preview_raw.get(cache_id)) {
+        (Some(picker), Some(raw_img)) => (
+            fit_centered_rect(area, raw_img.width(), raw_img.height(), picker.font_size),
+            picker.font_size,
+        ),
+        (_, Some(raw_img)) => (
+            fit_centered_rect(area, raw_img.width(), raw_img.height(), (10, 20)),
+            (10, 20),
+        ),
+        _ => (area, (10, 20)),
+    };
+
+    let key = (cache_id.to_string(), fit_rect.width, fit_rect.height);
+    if !state.update_preview_protos.contains_key(&key) {
+        if let (Some(picker), Some(raw_img)) = (state.picker, state.update_preview_raw.get(cache_id))
+        {
+            let (fw, fh) = font_size;
+            let px_w = (fit_rect.width as u32 * fw.max(6) as u32).clamp(64, 1440);
+            let px_h = (fit_rect.height as u32 * fh.max(12) as u32).clamp(48, 960);
+            let scaled = raw_img.resize(px_w, px_h, image::imageops::FilterType::Lanczos3);
+            let proto = build_stateful_protocol(picker, scaled);
+            state.update_preview_protos.insert(key.clone(), proto);
+        }
+    }
+
+    if let Some(proto) = state.update_preview_protos.get_mut(&key) {
+        frame.render_stateful_widget(hd_image_widget(), fit_rect, proto);
+    }
+}
+
 /// Shared `Resize` mode using Lanczos3 instead of ratatui-image's default `FilterType::Nearest`.
 pub fn hd_resize_mode() -> ratatui_image::Resize {
     ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Lanczos3))
@@ -308,6 +422,11 @@ pub fn build_stateful_protocol(
     mut picker: Picker,
     img: image::DynamicImage,
 ) -> Box<dyn StatefulProtocol> {
+    let style = active_thumbnail_style();
+    let img = apply_thumbnail_style(img, style);
+    if style == crate::config::ThumbnailStyle::ClassicHalfblock {
+        picker.protocol_type = ratatui_image::picker::ProtocolType::Halfblocks;
+    }
     static NEXT_KITTY_IMAGE_ID: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(100_000);
     if picker.protocol_type == ratatui_image::picker::ProtocolType::Kitty {

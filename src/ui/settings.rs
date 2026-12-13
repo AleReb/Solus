@@ -41,6 +41,10 @@ pub enum HubActionId {
     UiModeSwitch,
     PosterSize,
     HomeRows,
+    ModalProportion,
+    ThumbnailStyle,
+    DownloadFragments,
+    DownloadRateLimit,
     NetworkMode,
     AutoAbrDownshift,
     ForceIpv4,
@@ -54,6 +58,8 @@ pub enum HubActionId {
     RemoteTheme,
     RemoteArtMode,
     PlaybackEngine,
+    VideoDisplayMode,
+    HwdecMode,
     PerformanceMode,
     Anime4kMode,
     DebandMode,
@@ -136,6 +142,8 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
         .iter()
         .position(|&m| m == cfg.motion_mode)
         .unwrap_or(0);
+    let hwdec_idx = cfg.hwdec_mode.index();
+    let vdisp_idx = cfg.video_display_mode.index();
     let update_idx = if !cfg.update.check_on_startup {
         2
     } else if cfg.update.auto_install {
@@ -193,12 +201,105 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
             current: cfg.home_rows.index(),
         },
     };
+    let modal_prop_item = HubItem {
+        id: HubActionId::ModalProportion,
+        cat_idx: 5,
+        category: "◈ APPEARANCE & MODE",
+        label: "Popup & Studio Size",
+        keywords: "modal popup studio size fitted balanced classic retina 4k proportion",
+        badge: format!("[ {} ▾ ]", cfg.modal_proportion.label()),
+        description: "Control outer modal proportions across Settings, Playback, Download Manager & utility overlays. Fitted removes dead space on Retina/4K displays.",
+        kind: HubActionKind::Cycle {
+            options: vec!["Fitted", "Balanced", "Classic"],
+            current: cfg.modal_proportion.index(),
+        },
+    };
+    let thumb_style_item = HubItem {
+        id: HubActionId::ThumbnailStyle,
+        cat_idx: 5,
+        category: "◈ APPEARANCE & MODE",
+        label: "Cover & Thumbnail Style",
+        keywords: "thumbnail cover style retro pixel lofi halfblock hd art",
+        badge: format!("[ {} ▾ ]", cfg.thumbnail_style.label()),
+        description: "Choose how anime covers and episode thumbnails render: Full HD, pixelated Retro Crisp / Retro Lo-Fi, or Classic Halfblock.",
+        kind: HubActionKind::Cycle {
+            options: vec!["Full HD", "Retro Crisp", "Retro Lo-Fi", "Classic Halfblock"],
+            current: cfg.thumbnail_style.index(),
+        },
+    };
+    let dl_frag_idx = match cfg.download_concurrent_fragments {
+        0..=5 => 0,
+        6..=10 => 1,
+        11..=14 => 2,
+        _ => 3,
+    };
+    let dl_rate_idx = match cfg.download_rate_limit.as_deref() {
+        Some("2M") => 1,
+        Some("5M") => 2,
+        Some("10M") => 3,
+        Some("25M") => 4,
+        _ => 0,
+    };
+    let dl_rate_badge = cfg
+        .download_rate_limit
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unlimited");
+    let dl_frag_item = HubItem {
+        id: HubActionId::DownloadFragments,
+        cat_idx: 1,
+        category: "◈ NETWORK & STREAMING",
+        label: "Download Parallel Streams",
+        keywords: "download parallel fragments turbo speed threads offline vault",
+        badge: format!("[ {}x ▾ ]", cfg.download_concurrent_fragments.clamp(2, 16)),
+        description: "Parallel HLS fragment connections used by the Offline Vault Downloader (yt-dlp -N). Higher values maximize speed; lower values reduce Wi-Fi congestion.",
+        kind: HubActionKind::Cycle {
+            options: vec!["4x", "8x", "12x", "16x"],
+            current: dl_frag_idx,
+        },
+    };
+    let dl_rate_item = HubItem {
+        id: HubActionId::DownloadRateLimit,
+        cat_idx: 1,
+        category: "◈ NETWORK & STREAMING",
+        label: "Download Speed Limit",
+        keywords: "download rate limit bandwidth cap throttle offline vault",
+        badge: format!("[ {dl_rate_badge} ▾ ]"),
+        description: "Optional download bandwidth cap passed to yt-dlp (--limit-rate) so background offline downloads never saturate your connection.",
+        kind: HubActionKind::Cycle {
+            options: vec!["Unlimited", "2M", "5M", "10M", "25M"],
+            current: dl_rate_idx,
+        },
+    };
+
+    let video_disp_item = HubItem {
+        id: HubActionId::VideoDisplayMode,
+        cat_idx: 2,
+        category: "❖ VISUAL & PLAYBACK ENGINE",
+        label: "Video Display Mode",
+        keywords: "terminal video box split screen gpu overlay floating retro halfblock native window",
+        badge: format!("[ {} ▾ ]", cfg.video_display_mode.label()),
+        description: "Choose Native Window, In-Terminal Video Box (Kitty/Half-Block), Retro Terminal Box, or 100% Hardware GPU Split Overlay.",
+        kind: HubActionKind::Cycle {
+            options: vec![
+                "Native Window",
+                "Terminal Box",
+                "GPU Split Overlay",
+                "Retro Term Box",
+                "Half-Block Box",
+            ],
+            current: vdisp_idx,
+        },
+    };
 
     if state.is_sprout_mode() {
         return vec![
             mode_item,
             poster_size_item,
             home_rows_item,
+            modal_prop_item,
+            thumb_style_item,
+            video_disp_item,
             HubItem {
                 id: HubActionId::PerformanceMode,
                 cat_idx: 2,
@@ -325,6 +426,11 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
         mode_item,
         poster_size_item,
         home_rows_item,
+        modal_prop_item,
+        thumb_style_item,
+        video_disp_item,
+        dl_frag_item,
+        dl_rate_item,
         // ── 1. NETWORK & STREAMING ────────────────────────────────────────────
         HubItem {
             id: HubActionId::NetworkMode,
@@ -395,6 +501,25 @@ pub fn get_hub_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem> {
             kind: HubActionKind::Cycle {
                 options: vec!["Auto", "Eco", "Balanced", "Reference 4K"],
                 current: perf_idx,
+            },
+        },
+        HubItem {
+            id: HubActionId::HwdecMode,
+            cat_idx: 2,
+            category: "❖ VISUAL & PLAYBACK ENGINE",
+            label: "Video Decoding Recipe",
+            keywords: "hwdec decode gpu vulkan vaapi videotoolbox d3d11va cpu asahi opengl",
+            badge: format!("[ {} ▾ ]", cfg.hwdec_mode.label()),
+            description: "Cross-platform mpv decoder recipe: Auto Optimal picks zero-copy HW (or Asahi OpenGL VA-API), Full GPU prefers Vulkan, Smooth CPU Queue enables async vd-queue.",
+            kind: HubActionKind::Cycle {
+                options: vec![
+                    "Auto Optimal",
+                    "Full GPU (Vulkan First)",
+                    "Safe Compatibility",
+                    "Smooth CPU Queue",
+                    "Exact CPU (Reference)",
+                ],
+                current: hwdec_idx,
             },
         },
         HubItem {
@@ -739,8 +864,13 @@ pub fn get_filtered_items(cfg: &config::Config, state: &AppState) -> Vec<HubItem
 pub fn render_overlay(frame: &mut Frame, state: &mut AppState, cfg: &config::Config) {
     state.settings_hitboxes.clear();
     let full = frame.area();
-    let pct = modal_pct(full);
-    let area = centered_rect(pct.0, pct.1, full);
+    let _pct = modal_pct(full);
+    let area = crate::state::modal_rect_for(
+        full,
+        &crate::state::Screen::Settings,
+        cfg.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();
@@ -1473,7 +1603,10 @@ fn render_inspector_card(
     ];
 
     match item.id {
-        HubActionId::UiModeSwitch | HubActionId::PosterSize | HubActionId::HomeRows => {
+        HubActionId::UiModeSwitch
+        | HubActionId::PosterSize
+        | HubActionId::HomeRows
+        | HubActionId::ModalProportion => {
             let (tw, th) = state.last_terminal_size;
             let live_fit = crate::ui::home::preview_layout_summary(
                 tw.max(80),
@@ -1486,10 +1619,11 @@ fn render_inspector_card(
                 Span::styled("Active Mode : ", Style::default().fg(theme.text_dim)),
                 Span::styled(
                     format!(
-                        "{} · Size: {} · Rows: {}",
+                        "{} · Size: {} · Rows: {} · Popups: {}",
                         state.ui_mode.label(),
                         cfg.poster_size.label(),
-                        cfg.home_rows.label()
+                        cfg.home_rows.label(),
+                        cfg.modal_proportion.label(),
                     ),
                     Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
                 ),
@@ -1497,6 +1631,24 @@ fn render_inspector_card(
             lines.push(Line::from(vec![
                 Span::styled("Live Fit    : ", Style::default().fg(theme.text_dim)),
                 Span::styled(live_fit, Style::default().fg(theme.accent)),
+            ]));
+        }
+        HubActionId::DownloadFragments | HubActionId::DownloadRateLimit => {
+            let cap = cfg
+                .download_rate_limit
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unlimited");
+            lines.push(Line::from(vec![
+                Span::styled("Downloader  : ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!(
+                        "{}x parallel fragments · Speed cap: {}",
+                        cfg.download_concurrent_fragments.clamp(2, 16),
+                        cap
+                    ),
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
             ]));
         }
         HubActionId::NetworkMode

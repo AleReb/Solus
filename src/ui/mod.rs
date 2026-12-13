@@ -19,5 +19,6 @@ pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod tailored;
+pub mod terminal_video;
 pub mod theme;
 pub mod update_modal;

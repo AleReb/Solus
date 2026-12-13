@@ -47,7 +47,12 @@ fn format_seconds(seconds: f64) -> String {
 
 /// Render the Target Device Picker modal overlay.
 pub fn render_cast_modal(frame: &mut Frame, state: &AppState) {
-    let area = centered_rect(68, 55, frame.area());
+    let area = crate::state::modal_rect_for(
+        frame.area(),
+        &crate::state::Screen::CastModal,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();

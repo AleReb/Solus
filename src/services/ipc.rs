@@ -242,6 +242,24 @@ fn extract_client_message_f64_arg(line: &str, arg_idx: usize) -> Option<f64> {
     }
 }
 
+/// Push live host thermal & power telemetry into running `mpv` for the Resource/Thermal HUD.
+pub fn send_host_thermal_snapshot(snap: &crate::services::platform::PowerThermalSnapshot) -> bool {
+    let batt_s = if snap.on_battery { "1" } else { "0" };
+    let pct_s = snap
+        .battery_pct
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-1".to_string());
+    let tier_s = snap.thermal_level.as_u8().to_string();
+    let temp_s = snap
+        .temp_celsius
+        .map(|t| format!("{t:.1}"))
+        .unwrap_or_else(|| "-1".to_string());
+    let cmd = serde_json::json!({
+        "command": ["script-message", "solus-host-thermal", batt_s, pct_s, tier_s, temp_s]
+    });
+    try_send_via_active_monitor(&cmd.to_string())
+}
+
 /// Push Speech-VAD voice synchronization status and optional updated `sub-delay` live into running mpv.
 pub fn send_sub_sync_result(
     ok: bool,

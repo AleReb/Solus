@@ -22,7 +22,27 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc::Sender, Semaphore};
+use tokio::sync::{mpsc::Sender, Notify, Semaphore};
+
+/// Monotonic generation counter incremented whenever the user cancels the active download.
+static DOWNLOAD_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn download_cancel_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
+}
+
+/// Current active-download cancellation generation.
+pub fn current_cancel_gen() -> u64 {
+    DOWNLOAD_CANCEL_GEN.load(Ordering::SeqCst)
+}
+
+/// Immediately signal any in-flight episode download to abort and clean up its staging workspace.
+pub fn cancel_active_download() -> u64 {
+    let next = DOWNLOAD_CANCEL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    download_cancel_notify().notify_waiters();
+    next
+}
 
 /// Global concurrency cap for background `yt-dlp` / `ffmpeg` episode downloads.
 fn download_semaphore() -> &'static Semaphore {
@@ -167,6 +187,8 @@ pub struct DownloadTask {
     pub force_ipv4:           bool,
     pub container_ext:        String,
     pub concurrent_fragments: u8,
+    pub rate_limit:           Option<String>,
+    pub vault_dir_override:   Option<String>,
 }
 
 /// Hardware or fast CPU H.264 encoder available on this host for hardsub burn-in.
@@ -473,6 +495,27 @@ pub fn build_yt_dlp_args(
     force_ipv4: bool,
     has_aria2c: bool,
 ) -> Vec<String> {
+    build_yt_dlp_args_with_rate_limit(
+        stream_url,
+        out_path,
+        referer,
+        concurrent_fragments,
+        force_ipv4,
+        has_aria2c,
+        None,
+    )
+}
+
+/// Build high-throughput `yt-dlp` arguments with optional `--limit-rate`.
+pub fn build_yt_dlp_args_with_rate_limit(
+    stream_url: &str,
+    out_path: &str,
+    referer: &str,
+    concurrent_fragments: u8,
+    force_ipv4: bool,
+    has_aria2c: bool,
+    rate_limit: Option<&str>,
+) -> Vec<String> {
     let frags = concurrent_fragments.clamp(2, 16);
     let mut args = vec![
         "--hls-prefer-native".to_string(),
@@ -496,6 +539,10 @@ pub fn build_yt_dlp_args(
     ];
     if force_ipv4 {
         args.push("--force-ipv4".to_string());
+    }
+    if let Some(limit) = rate_limit.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--limit-rate".to_string());
+        args.push(limit.to_string());
     }
     // Use aria2c 16-connection accelerator automatically for direct non-HLS media streams
     if has_aria2c && !stream_url.to_ascii_lowercase().contains(".m3u8") {
@@ -826,10 +873,26 @@ pub fn sanitize_filename(title: &str) -> String {
 
 /// Get the destination vault directory for downloaded anime: ~/Movies/Solus/{Title}/
 pub fn get_vault_dir(title: &str) -> PathBuf {
+    get_vault_dir_with_override(title, None)
+}
+
+/// Get the destination vault directory honoring an optional user override root.
+pub fn get_vault_dir_with_override(title: &str, override_root: Option<&str>) -> PathBuf {
+    let safe_title = sanitize_filename(title);
+    if let Some(raw) = override_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let root = if let Some(rest) = raw.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        return root.join(safe_title);
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let safe_title = sanitize_filename(title);
     home.join("Movies").join("Solus").join(safe_title)
 }
 
@@ -862,16 +925,32 @@ pub fn parse_episode_range(input: &str, max_episodes: u32, unwatched: &[u32]) ->
     Vec::new()
 }
 
+/// Spawn a single episode download task (used by the visible queue pump).
+pub async fn download_single_episode_public(
+    task: DownloadTask,
+    cancel_gen: u64,
+    pool: SqlitePool,
+    tx:   Sender<AppMessage>,
+) {
+    cleanup_stale_staging_dirs();
+    download_single_episode(task, cancel_gen, pool, tx).await;
+}
+
 /// Spawn the background downloader queue for a batch of tasks.
+#[allow(dead_code)]
 pub fn spawn_batch_downloader(
     tasks: Vec<DownloadTask>,
     pool:  SqlitePool,
     tx:    Sender<AppMessage>,
 ) {
+    let cancel_gen = current_cancel_gen();
     tokio::spawn(async move {
         cleanup_stale_staging_dirs();
         for task in tasks {
-            download_single_episode(task, pool.clone(), tx.clone()).await;
+            if current_cancel_gen() != cancel_gen {
+                break;
+            }
+            download_single_episode(task, cancel_gen, pool.clone(), tx.clone()).await;
         }
     });
 }
@@ -960,9 +1039,13 @@ async fn run_ffmpeg_with_live_progress(
 
 async fn download_single_episode(
     task: DownloadTask,
+    cancel_gen: u64,
     pool: SqlitePool,
     tx:   Sender<AppMessage>,
 ) {
+    if current_cancel_gen() != cancel_gen {
+        return;
+    }
     // Deduplicate concurrent download requests for the same (anime_id, episode)
     let Some(_in_flight_guard) = InFlightDownloadGuard::try_acquire(task.anime_id, task.episode) else {
         return;
@@ -972,7 +1055,7 @@ async fn download_single_episode(
         return;
     };
 
-    let vault = get_vault_dir(&task.anime_title);
+    let vault = get_vault_dir_with_override(&task.anime_title, task.vault_dir_override.as_deref());
     if let Err(e) = tokio::fs::create_dir_all(&vault).await {
         let _ = tx
             .send(AppMessage::DownloadFailed(
@@ -1129,13 +1212,14 @@ async fn download_single_episode(
         .as_secs() as i64;
 
     let download_ok = if has_ytdlp {
-        let yt_args = build_yt_dlp_args(
+        let yt_args = build_yt_dlp_args_with_rate_limit(
             &task.stream_url,
             &raw_video_str,
             referer,
             frags,
             task.force_ipv4,
             has_aria2c,
+            task.rate_limit.as_deref(),
         );
         let mut child = match Command::new(&yt_cmd)
             .kill_on_drop(true)
@@ -1173,6 +1257,9 @@ async fn download_single_episode(
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if current_cancel_gen() != cancel_gen {
+                        break;
+                    }
                     if let Some((pct, spd)) = parse_yt_dlp_progress(&line) {
                         let mut st = base.clone();
                         st.dl_pct = pct.clamp(0.0, 100.0);
@@ -1187,9 +1274,23 @@ async fn download_single_episode(
             });
         }
 
-        match child.wait().await {
-            Ok(status) => status.success(),
-            Err(_) => false,
+        let notify = download_cancel_notify();
+        tokio::select! {
+            res = child.wait() => match res {
+                Ok(status) => status.success(),
+                Err(_) => false,
+            },
+            _ = async {
+                loop {
+                    if current_cancel_gen() != cancel_gen {
+                        break;
+                    }
+                    notify.notified().await;
+                }
+            } => {
+                let _ = child.kill().await;
+                return;
+            }
         }
     } else {
         let ffmpeg_cmd = find_ffmpeg_bin();

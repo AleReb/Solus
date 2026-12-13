@@ -21,12 +21,12 @@ use ratatui::{
 pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     state.calendar_hitboxes.clear();
     let full = frame.area();
-    let (pct_x, pct_y) = if full.width >= 115 && full.height >= 34 {
-        (94, 90)
-    } else {
-        (98, 94)
-    };
-    let area = centered_rect(pct_x, pct_y, full);
+    let area = crate::state::modal_rect_for(
+        full,
+        &crate::state::Screen::Calendar,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();

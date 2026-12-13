@@ -32,7 +32,12 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 }
 
 pub fn render_remote_modal(frame: &mut Frame, state: &AppState) {
-    let area = centered_rect(72, 86, frame.area());
+    let area = crate::state::modal_rect_for(
+        frame.area(),
+        &crate::state::Screen::RemoteModal,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();

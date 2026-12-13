@@ -60,8 +60,9 @@ pub fn render_with_image_policy(frame: &mut Frame, state: &mut AppState, allow_k
         && !state.is_batch_queue_modal_open
         && !state.synopsis_modal_open;
 
-    let area = frame.area();
-    state.last_terminal_size = (area.width, area.height);
+    let full = frame.area();
+    state.last_terminal_size = (full.width, full.height);
+    let area = state.screen_area.unwrap_or(full);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -80,9 +81,6 @@ pub fn render_with_image_policy(frame: &mut Frame, state: &mut AppState, allow_k
 
     if state.synopsis_modal_open {
         render_synopsis_modal(frame, state, &anime);
-    }
-    if state.is_download_modal_open {
-        crate::ui::download::render_download_modal(frame, state);
     }
 }
 
@@ -142,7 +140,12 @@ fn render_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState, anime: &A
         }
     }
     right_items.push((
-        "? Help [?]".to_string(),
+        "❖ Notes".to_string(),
+        Style::default().fg(emerald).add_modifier(Modifier::BOLD),
+        Some(DetailHit::NotesBtn),
+    ));
+    right_items.push((
+        "[?]".to_string(),
         Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         Some(DetailHit::HelpBtn),
     ));
@@ -2444,7 +2447,9 @@ mod tests {
         }
         assert!(txt_sp.contains("Sprout"));
         assert!(txt_sp.contains("Read Synopsis"));
-        assert!(txt_sp.contains("Help [?]"));
+        assert!(txt_sp.contains("❖ Notes"));
+        assert!(txt_sp.contains("[?]"));
+        assert!(!txt_sp.contains("Help [?]"));
         assert!(!txt_sp.contains("STREAM TELEMETRY"), "Sprout must hide technical stream telemetry");
         assert!(!txt_sp.contains("PLAYBACK"), "0-row footer: PLAYBACK bottom bar must be removed");
         assert!(state.sprout_ep_grid_cols >= 2, "Sprout must render multi-column episode tiles");
@@ -2471,7 +2476,9 @@ mod tests {
         assert!(txt_sv.contains("Episode Queue"));
         assert!(txt_sv.contains("Episode 1 Inspector"));
         assert!(txt_sv.contains("Lain Wired Y2K"));
-        assert!(txt_sv.contains("Help [?]"));
+        assert!(txt_sv.contains("❖ Notes"));
+        assert!(txt_sv.contains("[?]"));
+        assert!(!txt_sv.contains("Help [?]"));
         assert!(!txt_sv.contains("BROWSER "));
 
         // 3. Synopsis Popup (`[i]`): opens transparently over Detail with full genres & scroll hint

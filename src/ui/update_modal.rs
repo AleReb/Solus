@@ -26,12 +26,18 @@ const CORAL: Color = Color::Rgb(255, 80, 80);
 /// scrollable 2-tab `[1 · What's New]` / `[2 · Shoutouts]` support.
 pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
     state.update_modal_tab_hitboxes = [None, None];
+    state.update_modal_preview_hitboxes = [None; 5];
     state.update_modal_action_hitbox = None;
     let Some(phase) = state.update_modal_phase.clone() else {
         return;
     };
 
-    let area = centered_rect(80, 76, frame.area());
+    let area = crate::state::modal_rect_for(
+        frame.area(),
+        &crate::state::Screen::UpdateModal,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();
@@ -75,7 +81,7 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
 
     match &phase {
         UpdateModalPhase::Available { info } => {
-            render_available(frame, inner, info, border_color, active_tab, &mut scroll, &mut state.update_modal_tab_hitboxes, &mut state.update_modal_action_hitbox);
+            render_available(frame, inner, info, border_color, active_tab, &mut scroll, state);
         }
         UpdateModalPhase::Downloading {
             info,
@@ -94,13 +100,151 @@ pub fn render_overlay(frame: &mut Frame, state: &mut AppState) {
             version_label,
             simple_notes,
         } => {
-            render_post_update_welcome(frame, inner, version_label, simple_notes, border_color, active_tab, &mut scroll, &mut state.update_modal_tab_hitboxes, &mut state.update_modal_action_hitbox);
+            render_post_update_welcome(frame, inner, version_label, simple_notes, border_color, active_tab, &mut scroll, state);
         }
         UpdateModalPhase::Failed { error } => {
             render_failed(frame, inner, error, border_color);
         }
     }
     state.update_modal_scroll = scroll;
+}
+
+const WHATS_NEW_V2_1_SPLIT_VIDEO_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_1_split_video.jpg");
+const WHATS_NEW_V2_1_DISPLAY_MODES_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_1_display_modes.jpg");
+const WHATS_NEW_V2_1_POPUP_SIZE_JPG: &[u8] =
+    include_bytes!("../../assets/whats_new_v2_1_popup_size.jpg");
+
+pub const UPDATE_MODAL_SLIDE_COUNT: usize = 3;
+
+fn render_notes_with_gallery(
+    frame: &mut Frame,
+    area: Rect,
+    notes_lines: Vec<Line<'static>>,
+    scroll: &mut u16,
+    accent: Color,
+    show_gallery: bool,
+    state: &mut AppState,
+) {
+    state.update_modal_preview_hitboxes = [None; 5];
+
+    if show_gallery && area.width >= 82 && area.height >= 12 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(52),
+                Constraint::Length(1),
+                Constraint::Percentage(48),
+            ])
+            .split(area);
+
+        clamp_wrapped_scroll(&notes_lines, cols[0], scroll);
+        frame.render_widget(
+            Paragraph::new(notes_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((*scroll, 0)),
+            cols[0],
+        );
+
+        let slides: [(&str, &str, &'static [u8]); UPDATE_MODAL_SLIDE_COUNT] = [
+            (
+                " Preview 1/3 · Split-Screen Terminal Video ",
+                "__whats_new_v2_1_split_video__",
+                WHATS_NEW_V2_1_SPLIT_VIDEO_JPG,
+            ),
+            (
+                " Preview 2/3 · Five Ways to Watch & Downloads ",
+                "__whats_new_v2_1_display_modes__",
+                WHATS_NEW_V2_1_DISPLAY_MODES_JPG,
+            ),
+            (
+                " Preview 3/3 · Popup Sizing & Cover Styles ",
+                "__whats_new_v2_1_popup_size__",
+                WHATS_NEW_V2_1_POPUP_SIZE_JPG,
+            ),
+        ];
+
+        let idx = state.update_modal_slide % UPDATE_MODAL_SLIDE_COUNT;
+        let (title, cache_id, bytes) = slides[idx];
+
+        let right_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(2)])
+            .split(cols[2]);
+
+        let max_title_w = right_chunks[0].width.saturating_sub(2) as usize;
+        let fitted_title = crate::ui::bidi::truncate_to_width(title, max_title_w);
+
+        let box_block = Block::default()
+            .title(Span::styled(
+                fitted_title,
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Center)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Rgb(85, 95, 118)));
+        let img_area = box_block.inner(right_chunks[0]);
+        frame.render_widget(box_block, right_chunks[0]);
+        crate::ui::components::cover::render_embedded_image_preview(
+            frame, img_area, cache_id, bytes, state,
+        );
+
+        // Interactive clickable gallery pager:  ◀ [1] 2 3 ▶
+        let pager_area = right_chunks[1];
+        let parts: [&str; 5] = [
+            "◀",
+            if idx == 0 { "[1]" } else { "1" },
+            if idx == 1 { "[2]" } else { "2" },
+            if idx == 2 { "[3]" } else { "3" },
+            "▶",
+        ];
+        let gap: u16 = 1;
+        let total_w: u16 = parts
+            .iter()
+            .map(|s| s.chars().count() as u16)
+            .sum::<u16>()
+            + gap * 4;
+        let mut cx = pager_area.x + pager_area.width.saturating_sub(total_w) / 2;
+        let py = pager_area.y;
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(9);
+        for (i, lbl) in parts.iter().enumerate() {
+            let w = lbl.chars().count() as u16;
+            state.update_modal_preview_hitboxes[i] = Some(Rect::new(cx, py, w, 1));
+            cx = cx.saturating_add(w + gap);
+            let style = if i == 0 || i == 4 {
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+            } else if i - 1 == idx {
+                Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Rgb(150, 155, 175))
+            };
+            spans.push(Span::styled((*lbl).to_string(), style));
+            if i < 4 {
+                spans.push(Span::raw(" "));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(spans),
+                Line::from(Span::styled(
+                    "Press ← / → or click 1–3 to flip previews",
+                    Style::default().fg(Color::Rgb(135, 142, 165)),
+                )),
+            ])
+            .alignment(Alignment::Center),
+            pager_area,
+        );
+    } else {
+        clamp_wrapped_scroll(&notes_lines, area, scroll);
+        frame.render_widget(
+            Paragraph::new(notes_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((*scroll, 0)),
+            area,
+        );
+    }
 }
 
 fn push_shoutouts_section(lines: &mut Vec<Line<'static>>) {
@@ -317,8 +461,7 @@ fn render_available(
     accent: Color,
     active_tab: usize,
     scroll: &mut u16,
-    tab_hitboxes: &mut [Option<Rect>; 2],
-    action_hitbox: &mut Option<Rect>,
+    state: &mut AppState,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -331,7 +474,7 @@ fn render_available(
         ])
         .split(area);
 
-    render_tab_bar(frame, chunks[0], active_tab, accent, tab_hitboxes);
+    render_tab_bar(frame, chunks[0], active_tab, accent, &mut state.update_modal_tab_hitboxes);
 
     let version_lines = vec![Line::from(vec![
         Span::styled("Current Version: ", Style::default().fg(Color::Rgb(160, 160, 180))),
@@ -358,16 +501,18 @@ fn render_available(
         let notes = notes_for_info(info);
         push_plain_english_section(&mut notes_lines, &notes, "What's New & Fixed:");
     }
-    clamp_wrapped_scroll(&notes_lines, chunks[2], scroll);
-    frame.render_widget(
-        Paragraph::new(notes_lines)
-            .wrap(Wrap { trim: false })
-            .scroll((*scroll, 0)),
+    render_notes_with_gallery(
+        frame,
         chunks[2],
+        notes_lines,
+        scroll,
+        accent,
+        active_tab == 0,
+        state,
     );
 
     let safety = Paragraph::new(Line::from(Span::styled(
-        "[Tab / 1-2] Switch Tabs · [j/k / Wheel] Scroll · Your progress & queue stay safe.",
+        "[Tab / 1-2] Tabs · [←/→] Previews · [j/k / Wheel] Scroll",
         Style::default().fg(Color::Rgb(150, 155, 175)),
     )))
     .alignment(Alignment::Center);
@@ -396,7 +541,7 @@ fn render_available(
             Span::styled("Remind Me Later", Style::default().fg(Color::Rgb(180, 180, 195))),
         ])
     };
-    *action_hitbox = Some(chunks[4]);
+    state.update_modal_action_hitbox = Some(chunks[4]);
     frame.render_widget(
         Paragraph::new(vec![action_line]).alignment(Alignment::Center),
         chunks[4],
@@ -573,8 +718,7 @@ fn render_post_update_welcome(
     accent: Color,
     active_tab: usize,
     scroll: &mut u16,
-    tab_hitboxes: &mut [Option<Rect>; 2],
-    action_hitbox: &mut Option<Rect>,
+    state: &mut AppState,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -587,11 +731,11 @@ fn render_post_update_welcome(
         ])
         .split(area);
 
-    render_tab_bar(frame, chunks[0], active_tab, accent, tab_hitboxes);
+    render_tab_bar(frame, chunks[0], active_tab, accent, &mut state.update_modal_tab_hitboxes);
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Welcome to Solus v2.0.0 — our biggest upgrade yet! Scroll down to explore what's new:",
+            "Welcome to Solus v2.1.0 — here's what's new for you:",
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         )))
         .alignment(Alignment::Center),
@@ -609,24 +753,26 @@ fn render_post_update_welcome(
         };
         push_plain_english_section(&mut notes_lines, &notes, "What's New & Fixed:");
     }
-    clamp_wrapped_scroll(&notes_lines, chunks[2], scroll);
-    frame.render_widget(
-        Paragraph::new(notes_lines)
-            .wrap(Wrap { trim: false })
-            .scroll((*scroll, 0)),
+    render_notes_with_gallery(
+        frame,
         chunks[2],
+        notes_lines,
+        scroll,
+        accent,
+        active_tab == 0,
+        state,
     );
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "[Tab / 1-2 / Click] What's New & Shoutouts · [j/k / Wheel] Scroll · Re-open anytime via Settings [s]",
+            "[Tab / 1-2] Tabs · [←/→] Previews · [j/k / Wheel] Scroll · Settings [s]",
             Style::default().fg(Color::Rgb(150, 155, 175)),
         )))
         .alignment(Alignment::Center),
         chunks[3],
     );
 
-    *action_hitbox = Some(chunks[4]);
+    state.update_modal_action_hitbox = Some(chunks[4]);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -746,15 +892,27 @@ mod tests {
         assert!(dl_text.contains("64.0%"));
         assert!(dl_text.contains("Episodes stay in your queue until 90% completion"));
 
-        // 3. PostUpdateWelcome phase (Tab 1 What's New + Tab 2 Shoutouts)
-        state.open_post_update_welcome("v2.0.0".to_string(), info.simple_notes.clone());
+        // 3. PostUpdateWelcome phase (Tab 1 What's New + 3-slide preview gallery + Tab 2 Shoutouts)
+        state.open_post_update_welcome("v2.1.0".to_string(), default_current_release_notes());
         state.update_modal_tab = 0;
-        terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
-        let welcome_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(welcome_text.contains("Solus Just Got Better! (v2.0.0)"));
-        assert!(welcome_text.contains("Continue"));
-        assert!(state.update_modal_tab_hitboxes[0].is_some());
-        assert!(state.update_modal_tab_hitboxes[1].is_some());
+        for (idx, expected) in [
+            (0, "Preview 1/3"),
+            (1, "Preview 2/3"),
+            (2, "Preview 3/3"),
+        ] {
+            state.update_modal_slide = idx;
+            terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
+            let welcome_text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(welcome_text.contains("Solus Just Got Better! (v2.1.0)"));
+            assert!(welcome_text.contains(expected), "missing {expected}");
+            assert!(welcome_text.contains("Continue"));
+            assert!(state.update_modal_tab_hitboxes[0].is_some());
+            assert!(state.update_modal_tab_hitboxes[1].is_some());
+            assert!(
+                state.update_modal_preview_hitboxes.iter().all(|h| h.is_some()),
+                "all 5 preview pager hitboxes should be populated"
+            );
+        }
 
         state.update_modal_tab = 1;
         terminal.draw(|f| render_overlay(f, &mut state)).unwrap();
