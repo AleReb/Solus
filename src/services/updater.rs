@@ -81,6 +81,9 @@ pub fn current_release_notes_hash() -> String {
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[SECTION] What's Fixed in v2.1.1 — Turbo Streaming & Instant Y2K Art",
+    "[FIXED] Much Faster Buffering & Smooth Playback (Turbo Stream Pre-Loading): Solus now downloads up to 6 upcoming video segments at the same time in the background and automatically picks the fastest streaming server based on real video speed—eliminating mid-episode pauses and slow loading. How to use: Works automatically on every stream!",
+    "[FIXED] Instant Y2K Anime Loading Cards Are Back: All 11 Y2K anime loading cards now appear the instant your player opens (and rotate smoothly if a stream ever pauses to buffer) with live download speed and cache progress—without adding any extra startup wait.",
     "[SECTION] Watch Right Inside Your Terminal",
     "[NEW] Built-In Terminal Video & Split-Screen: Watch anime right inside your terminal without leaving Solus! Keep your Watchlist and Trending shelves open on one side while your episode plays smoothly on the other, drag the center divider (or press '[' / ']') to make the video as large as you like, or right-click the video for quick size presets and layouts. How to use: Open Settings ('s') -> Video Display Mode, or right-click the video box anytime.",
     "[NEW] Five Ways to Watch: Pick whatever fits your screen and mood—a classic separate player window, an in-terminal video box, a seamless GPU split overlay that locks cleanly onto your split pane, a retro pixel box, or a half-block box that works in almost any terminal. How to use: Choose your favorite under Settings ('s') -> Video Display Mode.",
@@ -101,7 +104,7 @@ const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
 pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
     ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
     ("@AleReb", "Contributed early improvements to Solus."),
-    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.1.0!"),
+    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.1.1!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -1199,6 +1202,8 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         let notes = default_current_release_notes();
         assert!(notes.len() >= 10, "v2.1.0 release notes should be rich and thorough");
         assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
+        assert!(notes.iter().any(|n| n.contains("Turbo Stream Pre-Loading")));
+        assert!(notes.iter().any(|n| n.contains("Instant Y2K Anime Loading Cards")));
         assert!(notes.iter().any(|n| n.contains("Built-In Terminal Video") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("All-In-One Offline Library") && n.contains("How to use:")));
         assert!(notes.iter().any(|n| n.contains("Better Popup & Window Sizing") && n.contains("How to use:")));

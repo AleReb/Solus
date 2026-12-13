@@ -1225,11 +1225,12 @@ async fn probe_segment_zero_bytes(
     seg_url: &str,
     referer: &str,
 ) -> (bool, bool) {
+    let t0 = std::time::Instant::now();
     let Ok(resp) = client
         .get(seg_url)
         .header("Referer", referer)
-        .header("Range", "bytes=0-4095")
-        .timeout(Duration::from_secs(3))
+        .header("Range", "bytes=0-65535")
+        .timeout(Duration::from_secs(4))
         .send()
         .await
     else {
@@ -1247,6 +1248,15 @@ async fn probe_segment_zero_bytes(
     let head_lower = String::from_utf8_lossy(&bytes[..bytes.len().min(64)]).to_ascii_lowercase();
     if head_lower.contains("<html") || head_lower.contains("<!doctype") || head_lower.contains("error") {
         return (false, false);
+    }
+    // Measure actual video CDN throughput (KiB/s) so throttled CDNs (e.g. 69 KiB/s) are
+    // demoted below fast mirrors even if their HTML metadata page scraped quickly.
+    if bytes.len() >= 16_384 {
+        let secs = t0.elapsed().as_secs_f64().max(0.015);
+        let kbps = ((bytes.len() as f64 / 1024.0) / secs).round() as u64;
+        if let Some(fam) = provider_family_from_referer(referer) {
+            record_provider_cdn_speed(fam, kbps);
+        }
     }
     let needs_proxy = crate::services::hls_proxy::detect_disguised_image_prefix(&bytes).is_some();
     (true, needs_proxy)
@@ -1372,6 +1382,8 @@ pub fn sort_providers_for_sub_lang(providers: &mut [ProviderOption], sub_lang_or
 #[derive(Debug, Clone, Copy)]
 struct ProviderSpeedStats {
     avg_ms: u64,
+    /// Measured real video segment CDN throughput in KiB/s (takes precedence over HTML scrape RTT).
+    cdn_kbps: Option<u64>,
     consecutive_failures: u8,
     last_fail_at: Option<std::time::Instant>,
 }
@@ -1400,17 +1412,54 @@ fn provider_family_key(id: &str) -> &'static str {
     }
 }
 
-/// Record a provider probe outcome (milliseconds on success, or failure) so Solus automatically
-/// ranks the fastest healthy sources first and avoids stalling on dead mirrors.
+fn provider_family_from_referer(referer: &str) -> Option<&'static str> {
+    let r = referer.to_ascii_lowercase();
+    if r.contains("megaplay") {
+        Some("megaplay")
+    } else if r.contains("zokoanime") {
+        Some("zoko")
+    } else if r.contains("vidmoly") || r.contains("9anime") {
+        Some("9anime")
+    } else if r.contains("hianime") {
+        Some("hianime")
+    } else if r.contains("animeheaven") {
+        Some("animeheaven")
+    } else if r.contains("animegg") {
+        Some("animegg")
+    } else {
+        None
+    }
+}
+
+/// Record real video segment CDN throughput (KiB/s) measured during health probing or playback.
+pub fn record_provider_cdn_speed(family: &str, kbps: u64) {
+    if let Ok(mut map) = provider_speed_table().lock() {
+        let clamped = kbps.clamp(1, 100_000);
+        let entry = map.entry(family.to_string()).or_insert(ProviderSpeedStats {
+            avg_ms: 1500,
+            cdn_kbps: Some(clamped),
+            consecutive_failures: 0,
+            last_fail_at: None,
+        });
+        entry.cdn_kbps = Some(match entry.cdn_kbps {
+            Some(prev) => (prev * 2 + clamped) / 3,
+            None => clamped,
+        });
+    }
+}
+
+/// Record a provider probe outcome (milliseconds on success, or failure) so Solus avoids stalling
+/// on repeatedly dead mirrors without letting slow-CDN HTML scrapers outrank fast video CDNs.
 pub fn record_provider_probe_result(family: &str, elapsed_ms: u64, succeeded: bool) {
     if let Ok(mut map) = provider_speed_table().lock() {
         let entry = map.entry(family.to_string()).or_insert(ProviderSpeedStats {
-            avg_ms: elapsed_ms.clamp(100, 9000),
+            avg_ms: elapsed_ms.clamp(100, 10_000),
+            cdn_kbps: None,
             consecutive_failures: 0,
             last_fail_at: None,
         });
         if succeeded {
-            entry.avg_ms = ((entry.avg_ms * 3) + elapsed_ms.clamp(50, 9000)) / 4;
+            entry.avg_ms = ((entry.avg_ms * 3) + elapsed_ms.clamp(50, 10_000)) / 4;
             entry.consecutive_failures = 0;
             entry.last_fail_at = None;
         } else {
@@ -1433,21 +1482,30 @@ fn provider_in_cooldown(family: &str) -> bool {
         })
 }
 
-/// Sort key combining measured speed tier (fastest healthy first) with base quality priority.
+/// Sort key combining real video CDN throughput tier with clean-stream quality priority.
+/// Fast CDNs (>=500 KiB/s) preserve natural quality order (MegaPlay > Vidmoly > AnimeHeaven > Zoko),
+/// whereas throttled CDNs (<250 KiB/s, e.g. 69 KiB/s) are automatically demoted below healthy mirrors.
 pub fn provider_speed_sort_key(id: &str) -> (u8, u64, u8) {
     let family = provider_family_key(id);
     let base = provider_rank_priority(id);
     if let Ok(map) = provider_speed_table().lock() {
         if let Some(st) = map.get(family) {
-            if st.consecutive_failures == 0 {
-                // Bucket latency into 400ms bands so similarly fast providers keep their quality rank
-                let bucket = (st.avg_ms / 400).min(20);
-                return (0, bucket, base);
+            if st.consecutive_failures >= 3 {
+                return (3, st.consecutive_failures as u64, base);
             }
-            return (1, 20 + st.consecutive_failures as u64, base);
+            if let Some(kbps) = st.cdn_kbps {
+                let tier = if kbps >= 500 {
+                    0 // Fast CDN
+                } else if kbps >= 250 {
+                    1 // Moderate CDN
+                } else {
+                    2 // Throttled CDN (demote below healthy mirrors)
+                };
+                return (tier, base as u64, base);
+            }
         }
     }
-    (0, 5, base)
+    (0, base as u64, base)
 }
 
 fn provider_rank_priority(id: &str) -> u8 {
@@ -1786,8 +1844,10 @@ pub async fn fetch_stream_info_progressive<F>(
 where
     F: FnMut(StreamInfo, bool) + Send,
 {
-    let client = build_http_client(force_ipv4, timeout_secs.clamp(4, 7));
-    let probe_timeout = Duration::from_secs(timeout_secs.clamp(4, 6));
+    // Allow multi-hop API providers (MegaPlay Direct / 9anime / HiAnime) up to 9–10s so fast CDNs
+    // are never prematurely aborted, while `StreamInfoPartial` still unlocks the UI in 1–2s!
+    let client = build_http_client(force_ipv4, timeout_secs.clamp(6, 10));
+    let probe_timeout = Duration::from_secs(timeout_secs.clamp(8, 10));
     let query_title = identity.primary_query();
     let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<ProbeBatch>(16);
 
@@ -4878,5 +4938,25 @@ index-f1.m3u8
             Some("\"Reincarnated as a Sword\" Sora ni Ukanderu no wa Shima Deshita"),
             "Reincarnated as a Sword - S02E01.en.srt",
         ));
+    }
+
+    #[test]
+    fn test_provider_ranking_demotes_throttled_cdn_even_with_fast_html_probe() {
+        // Fast HTML scrape (300ms) on a severely throttled video CDN (69 KiB/s)
+        record_provider_probe_result("zoko", 300, true);
+        record_provider_cdn_speed("zoko", 69);
+
+        // Slower API handshake (6500ms) on a high-throughput video CDN (2400 KiB/s)
+        record_provider_probe_result("megaplay", 6500, true);
+        record_provider_cdn_speed("megaplay", 2400);
+
+        let megaplay_key = provider_speed_sort_key("megaplay_mal");
+        let zoko_key = provider_speed_sort_key("zoko");
+        assert!(
+            megaplay_key < zoko_key,
+            "Fast video CDN (MegaPlay) must rank ahead of throttled 69 KiB/s CDN (Zoko): {:?} vs {:?}",
+            megaplay_key,
+            zoko_key
+        );
     }
 }

@@ -69,6 +69,92 @@ static LOADING_VARIANT_SEQ: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Total number of bundled Y2K/anime showcase portraits.
 pub const Y2K_ART_COUNT: usize = Y2K_ASSETS.len();
 
+/// Side length in pixels for each square Y2K portrait overlay (`460x460` BGRA) used by `mpv` `overlay-add`.
+pub const Y2K_PORTRAIT_DIM: u32 = 460;
+
+/// Ensures all 11 unique `460x460` premultiplied BGRA Y2K anime portraits exist in cache
+/// (`y2k_0.bgra` .. `y2k_10.bgra`) and returns their parent directory for zero-delay `mpv` `overlay-add`.
+pub fn ensure_y2k_portrait_pack() -> Option<PathBuf> {
+    let dir = crate::config::Config::cache_dir()
+        .map(|d| d.join("loading").join("portraits_v1"))
+        .unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("solus-loading")
+                .join("portraits_v1")
+        });
+    std::fs::create_dir_all(&dir).ok()?;
+
+    let expected_bytes = (Y2K_PORTRAIT_DIM * Y2K_PORTRAIT_DIM * 4) as u64;
+    for (idx, (bytes, accent_rgb, _tag)) in Y2K_ASSETS.iter().enumerate() {
+        let out_path = dir.join(format!("y2k_{idx}.bgra"));
+        let already_valid = std::fs::metadata(&out_path)
+            .map(|m| m.is_file() && m.len() == expected_bytes)
+            .unwrap_or(false);
+        if already_valid {
+            continue;
+        }
+
+        let src = image::load_from_memory(bytes).ok()?;
+        let mut portrait = src
+            .resize_to_fill(
+                Y2K_PORTRAIT_DIM,
+                Y2K_PORTRAIT_DIM,
+                imageops::FilterType::CatmullRom,
+            )
+            .to_rgba8();
+
+        // Subtle every-3-pixel Y2K CRT scanline pass
+        for y in (0..Y2K_PORTRAIT_DIM).step_by(3) {
+            for x in 0..Y2K_PORTRAIT_DIM {
+                let px = portrait.get_pixel_mut(x, y);
+                px[0] = ((px[0] as u16 * 84) / 100) as u8;
+                px[1] = ((px[1] as u16 * 84) / 100) as u8;
+                px[2] = ((px[2] as u16 * 84) / 100) as u8;
+                px[3] = 255;
+            }
+        }
+
+        let accent = Rgba([accent_rgb[0], accent_rgb[1], accent_rgb[2], 255]);
+        let inner_dark = Rgba([12, 14, 22, 255]);
+        let white = Rgba([244, 246, 252, 255]);
+
+        draw_rect_outline(
+            &mut portrait,
+            0,
+            0,
+            Y2K_PORTRAIT_DIM,
+            Y2K_PORTRAIT_DIM,
+            4,
+            accent,
+        );
+        draw_rect_outline(
+            &mut portrait,
+            4,
+            4,
+            Y2K_PORTRAIT_DIM - 8,
+            Y2K_PORTRAIT_DIM - 8,
+            2,
+            inner_dark,
+        );
+        draw_y2k_star(&mut portrait, Y2K_PORTRAIT_DIM - 24, 24, 12, accent);
+        draw_y2k_star(&mut portrait, 24, Y2K_PORTRAIT_DIM - 24, 9, white);
+
+        let mut bgra = Vec::with_capacity(expected_bytes as usize);
+        for px in portrait.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(255);
+        }
+
+        let tmp_path = dir.join(format!("y2k_{idx}.bgra.tmp"));
+        std::fs::write(&tmp_path, &bgra).ok()?;
+        let _ = std::fs::rename(&tmp_path, &out_path);
+    }
+
+    Some(dir)
+}
+
 /// Return the raw embedded JPEG bytes and showcase tag for a curated character portrait slot.
 pub fn raw_y2k_art(idx: usize) -> (&'static [u8], &'static str) {
     let entry = Y2K_ASSETS[idx % Y2K_ASSETS.len()];
@@ -361,6 +447,17 @@ mod tests {
             assert!(path.is_file());
             let img = image::open(&path).expect("should decode generated JPEG");
             assert_eq!(img.dimensions(), (1280, 720));
+        }
+    }
+
+    #[test]
+    fn test_ensure_y2k_portrait_pack_builds_all_eleven_bgra_files() {
+        let dir = ensure_y2k_portrait_pack().expect("portrait pack should succeed");
+        let expected = (Y2K_PORTRAIT_DIM * Y2K_PORTRAIT_DIM * 4) as u64;
+        for idx in 0..Y2K_ART_COUNT {
+            let p = dir.join(format!("y2k_{idx}.bgra"));
+            let meta = std::fs::metadata(&p).expect("portrait file should exist");
+            assert_eq!(meta.len(), expected);
         }
     }
 }

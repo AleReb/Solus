@@ -161,8 +161,14 @@ pub struct PlayOptions {
     pub glsl_shaders: Option<String>,
     /// Cinema-grade subtitle styling and collision configuration
     pub sub_style: Option<crate::services::substyler::SubtitleStyleConfig>,
-    /// Optional Y2K loading card shown before stream starts
+    /// Optional Y2K loading card shown before stream starts (legacy static playlist image)
     pub loading_image: Option<String>,
+    /// Cached directory of 11 premultiplied 460x460 BGRA Y2K anime portraits for zero-delay `overlay-add`
+    #[serde(default)]
+    pub loading_art_dir: Option<String>,
+    /// Rotating Y2K card index (0..11) for zero-delay launch & mid-stream buffer overlays
+    #[serde(default)]
+    pub loading_variant_idx: usize,
     /// Persistent subtitle synchronization delay in milliseconds (0 = no delay)
     #[serde(default)]
     pub sub_delay_ms: i32,
@@ -617,10 +623,310 @@ pub fn ensure_youtube_input_conf() -> Option<PathBuf> {
 }
 
 const SOLUS_AUDIO_LUA: &str = r##"-- Solus Unified libmpv Companion Script (mpv / mpv.net / Celluloid):
+--   0. Zero-Delay Y2K Anime Portrait Loader & Mid-Stream Buffering Overlay (overlay-add + CRT ASS)
 --   1. Smart Audio Cycle Bridge (# / Ctrl+a)
 --   2. Floating Picture-in-Picture Controller (p toggle, P cycle corner/size)
 --   3. Live Mastering Hotkeys (a Shaders, d Deband, m Motion Cadence, g Perf Tier)
 --   4. Multi-Color Curated Bento Video Info HUD (i 6s toggle, I 1Hz pin, F1 raw stats)
+
+-- =============================================================================
+-- 0. Zero-Delay Y2K Anime Portrait Loader & Mid-Stream Buffering Overlay
+-- =============================================================================
+local y2k_card_dir = mp.get_opt("solus_card_dir") or ""
+local y2k_card_count = math.max(1, tonumber(mp.get_opt("solus_card_count") or "11") or 11)
+local y2k_card_idx = (tonumber(mp.get_opt("solus_card_idx") or "0") or 0) % y2k_card_count
+local y2k_title = (mp.get_opt("solus_title") or "Solus Stream"):gsub("[{}]", ""):gsub("[\r\n]+", " ")
+local y2k_ep = (mp.get_opt("solus_ep") or ""):gsub("[{}]", ""):gsub("[\r\n]+", " ")
+local y2k_qual = (mp.get_opt("solus_quality") or "HD"):gsub("[{}]", ""):gsub("[\r\n]+", " ")
+
+local y2k_themes = {
+    { tag = "CRT PHOSPHOR",  col = "&H87E76E&" },
+    { tag = "CYBER AUDIO",   col = "&HFAA560&" },
+    { tag = "INK SKETCH",    col = "&HEBE7E5&" },
+    { tag = "MIDNIGHT DECK", col = "&HFCB4A5&" },
+    { tag = "MINT STAR",     col = "&HACEF86&" },
+    { tag = "NEON CAT",      col = "&HF88C81&" },
+    { tag = "HALFTONE STAR", col = "&HE1D5CB&" },
+    { tag = "CYBER VIOLET",  col = "&HFC84C0&" },
+    { tag = "CYAN HALO",     col = "&HD4EA5E&" },
+    { tag = "ICE MATRIX",    col = "&HFDC593&" },
+    { tag = "TEAL SIGNAL",   col = "&HBFD42D&" },
+}
+
+local loader_ov = mp.create_osd_overlay("ass-events")
+loader_ov.res_x = 1280
+loader_ov.res_y = 720
+local Y2K_OVERLAY_ID = 61
+local loader_phase = 0.0
+local loader_cache_pct = nil
+local loader_cache_spd = 0
+local loader_cache_dur = 0
+local loader_active = (y2k_card_dir ~= "")
+local loader_boot = true
+local loader_timer = nil
+local loader_bmp_shown = false
+local loader_shown_card = -1
+local loader_shown_x = -1
+local loader_shown_y = -1
+local loader_shown_sz = -1
+
+local function loader_fmt_speed(bps)
+    if not bps or bps <= 0 then return "" end
+    if bps >= 1048576 then
+        return string.format("%.1f MB/s", bps / 1048576.0)
+    elseif bps >= 1024 then
+        return string.format("%d KB/s", math.floor(bps / 1024.0))
+    end
+    return string.format("%d B/s", math.floor(bps))
+end
+
+local function loader_file_exists(p)
+    if not p or p == "" then return false end
+    local f = io.open(p, "rb")
+    if f then f:close(); return true end
+    return false
+end
+
+local function loader_portrait_path(idx)
+    if y2k_card_dir == "" then return nil end
+    local p = string.format("%s/y2k_%d.bgra", y2k_card_dir, idx % y2k_card_count)
+    if loader_file_exists(p) then return p end
+    return nil
+end
+
+local function loader_advance_card()
+    local stride = (y2k_card_count > 3 and (y2k_card_count % 3 ~= 0)) and 3 or 1
+    for step = 1, y2k_card_count do
+        local cand = (y2k_card_idx + step * stride) % y2k_card_count
+        if loader_portrait_path(cand) then
+            y2k_card_idx = cand
+            return
+        end
+    end
+    y2k_card_idx = (y2k_card_idx + 1) % y2k_card_count
+end
+
+local function loader_clear_bmp()
+    if loader_bmp_shown then
+        pcall(function()
+            mp.command_native({ name = "overlay-remove", id = Y2K_OVERLAY_ID })
+        end)
+        loader_bmp_shown = false
+        loader_shown_card = -1
+        loader_shown_x = -1
+        loader_shown_y = -1
+        loader_shown_sz = -1
+    end
+end
+
+local function loader_wrap_two(str, max_col)
+    if #str <= max_col then return str, "" end
+    local split = max_col
+    for i = max_col, math.max(1, max_col - 14), -1 do
+        if string.sub(str, i, i) == " " then split = i; break end
+    end
+    local l1 = string.sub(str, 1, split):gsub("%s+$", "")
+    local l2 = string.sub(str, split + 1):gsub("^%s+", "")
+    if #l2 > max_col then l2 = string.sub(l2, 1, max_col - 3) .. "..." end
+    return l1, l2
+end
+
+local function render_y2k_loader()
+    if not loader_active or y2k_card_dir == "" then
+        loader_clear_bmp()
+        loader_ov:remove()
+        return
+    end
+    local osd_w = mp.get_property_number("osd-width", 0) or 0
+    local osd_h = mp.get_property_number("osd-height", 0) or 0
+    if osd_w <= 0 or osd_h <= 0 then return end
+
+    loader_ov.res_x = osd_w
+    loader_ov.res_y = osd_h
+
+    local sc = math.min(osd_w / 1280.0, osd_h / 720.0)
+    local dw = math.floor(1280 * sc)
+    local dh = math.floor(720 * sc)
+    local ox = math.floor((osd_w - dw) / 2)
+    local oy = math.floor((osd_h - dh) / 2)
+    local function px(x) return math.floor(ox + x * sc) end
+    local function py(y) return math.floor(oy + y * sc) end
+    local function ps(v) return math.max(1, math.floor(v * sc)) end
+
+    local th = y2k_themes[(y2k_card_idx % #y2k_themes) + 1]
+    local p_path = loader_portrait_path(y2k_card_idx)
+    local art_x = px(84)
+    local art_y = py(130)
+    local art_sz = math.max(32, ps(460))
+    if p_path then
+        if (not loader_bmp_shown) or loader_shown_card ~= y2k_card_idx or loader_shown_x ~= art_x or loader_shown_y ~= art_y or loader_shown_sz ~= art_sz then
+            pcall(function()
+                mp.command_native({
+                    name = "overlay-add",
+                    id = Y2K_OVERLAY_ID,
+                    x = art_x,
+                    y = art_y,
+                    file = p_path,
+                    offset = 0,
+                    fmt = "bgra",
+                    w = 460,
+                    h = 460,
+                    stride = 460 * 4,
+                    dw = art_sz,
+                    dh = art_sz,
+                })
+            end)
+            loader_bmp_shown = true
+            loader_shown_card = y2k_card_idx
+            loader_shown_x = art_x
+            loader_shown_y = art_y
+            loader_shown_sz = art_sz
+        end
+    else
+        loader_clear_bmp()
+    end
+
+    loader_phase = (loader_phase + 0.05) % 1.0
+    local bar_x = px(594)
+    local bar_y = py(392)
+    local bar_w = math.max(40, ps(580))
+    local bar_h = math.max(6, ps(22))
+    local pad = math.max(2, ps(3))
+    local track_w = bar_w - pad * 2
+    local track_h = bar_h - pad * 2
+
+    local fill_off = 0
+    local fill_w = math.max(12, math.floor(track_w * 0.28))
+    local spd_txt = loader_fmt_speed(loader_cache_spd)
+    local spd_sfx = (spd_txt ~= "") and ("  ·  " .. spd_txt) or ""
+    local dur_txt = (loader_cache_dur and loader_cache_dur > 0.1) and string.format("  ·  %.1fs cached", loader_cache_dur) or ""
+    local status_line = (loader_boot and "Turbo Parallel Stream Connecting" or "Re-buffering Stream") .. spd_sfx .. dur_txt .. "..."
+
+    if loader_cache_pct and loader_cache_pct > 0 and loader_cache_pct < 100 then
+        fill_off = 0
+        fill_w = math.max(12, math.floor(track_w * (loader_cache_pct / 100.0)))
+        status_line = string.format("Buffering %d%%%s%s", math.floor(loader_cache_pct), spd_sfx, dur_txt)
+    else
+        local pulse_w = math.max(20, math.floor(track_w * 0.30))
+        fill_off = math.floor(loader_phase * (track_w - pulse_w))
+        fill_w = pulse_w
+    end
+
+    local headline = loader_boot and "NOW LOADING..." or "BUFFERING STREAM..."
+    local ep_tag = (y2k_ep ~= "") and ("EPISODE " .. y2k_ep .. "  ·  ") or ""
+    local sub_info = ep_tag .. y2k_qual .. "  ·  SOLUS TURBO HLS"
+    if #sub_info > 54 then sub_info = string.sub(sub_info, 1, 51) .. "..." end
+    local tl1, tl2 = loader_wrap_two(y2k_title, 30)
+
+    local bx0, by0 = px(24), py(24)
+    local bx1, by1 = px(1256), py(696)
+    local cl = ps(26)
+    local ct = math.max(2, ps(3))
+    local hud_x = px(594)
+    local card_badge = string.format("CARD %02d/%02d", (y2k_card_idx % y2k_card_count) + 1, y2k_card_count)
+
+    local ass = string.format(
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H140E0B&\\1a&H0A&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c&H3D3630&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&H100E0C&}SOLUS // STUDIO\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}%s   {\\1c&HA69A8E&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFAF4F0&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c&H1C1814&\\3c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HC8B8A4&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H3D3630&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}SOLUS PLAYER KEYS:\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFAF4F0&}TAB  Skip Intro     N  Next Ep     I  Info HUD\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HA69A8E&}P  PiP Float        Y  Sync Sub    F  Fullscreen",
+        osd_w, osd_w, osd_h, osd_h,
+        bx0, by0, bx1, by0, bx1, by1, bx0, by1,
+        th.col, bx0, by0, bx0 + cl, by0, bx0 + cl, by0 + ct, bx0 + ct, by0 + ct, bx0 + ct, by0 + cl, bx0, by0 + cl,
+        th.col, bx1 - cl, by0, bx1, by0, bx1, by0 + cl, bx1 - ct, by0 + cl, bx1 - ct, by0 + ct, bx1 - cl, by0 + ct,
+        th.col, bx0, by1 - cl, bx0 + ct, by1 - cl, bx0 + ct, by1 - ct, bx0 + cl, by1 - ct, bx0 + cl, by1, bx0, by1,
+        th.col, bx1 - ct, by1 - cl, bx1, by1 - cl, bx1, by1, bx1 - cl, by1, bx1 - cl, by1 - ct, bx1 - ct, by1 - ct,
+        hud_x, py(146), th.col, ps(240), ps(240), ps(34), ps(34),
+        hud_x + ps(14), py(152), math.max(11, ps(20)),
+        hud_x + ps(258), py(154), math.max(10, ps(17)), th.col, th.tag, card_badge,
+        hud_x, py(198), math.max(16, ps(36)), headline,
+        hud_x, py(252), math.max(10, ps(18)), th.col, sub_info,
+        hud_x, py(288), math.max(12, ps(24)), tl1,
+        hud_x, py(328), math.max(12, ps(24)), tl2,
+        bar_x, bar_y, th.col, bar_w, bar_w, bar_h, bar_h,
+        bar_x + pad + fill_off, bar_y + pad, th.col, fill_w, fill_w, track_h, track_h,
+        hud_x, py(426), math.max(10, ps(18)), status_line,
+        hud_x, py(486), bar_w, bar_w, math.max(1, ps(2)), math.max(1, ps(2)),
+        hud_x, py(504), math.max(10, ps(16)), th.col,
+        hud_x, py(530), math.max(9, ps(16)),
+        hud_x, py(556), math.max(9, ps(16))
+    )
+    loader_ov.data = ass
+    loader_ov:update()
+end
+
+local function start_y2k_loader()
+    if y2k_card_dir == "" then return end
+    if not loader_timer then
+        loader_timer = mp.add_periodic_timer(0.06, render_y2k_loader)
+    end
+    render_y2k_loader()
+end
+
+local function stop_y2k_loader()
+    loader_active = false
+    loader_boot = false
+    if loader_timer then
+        loader_timer:kill()
+        loader_timer = nil
+    end
+    loader_clear_bmp()
+    loader_ov:remove()
+end
+
+if y2k_card_dir ~= "" then
+    start_y2k_loader()
+    mp.register_event("playback-restart", function()
+        if not mp.get_property_bool("paused-for-cache", false) then
+            stop_y2k_loader()
+        end
+    end)
+    mp.observe_property("paused-for-cache", "bool", function(_, val)
+        if val then
+            if not loader_active then
+                loader_boot = false
+                loader_advance_card()
+                loader_active = true
+                loader_phase = 0.0
+                start_y2k_loader()
+            end
+        else
+            local t = mp.get_property_number("time-pos", 0)
+            if t and t > 0.02 then stop_y2k_loader() end
+        end
+    end)
+    mp.observe_property("time-pos", "number", function(_, val)
+        if val and val > 0.04 and not mp.get_property_bool("paused-for-cache", false) then
+            stop_y2k_loader()
+        end
+    end)
+    mp.observe_property("osd-dimensions", "native", function()
+        if loader_active then render_y2k_loader() end
+    end)
+    mp.observe_property("cache-buffering-state", "number", function(_, val) loader_cache_pct = val end)
+    mp.observe_property("cache-speed", "number", function(_, val) loader_cache_spd = val or 0 end)
+    mp.observe_property("demuxer-cache-duration", "number", function(_, val) loader_cache_dur = val or 0 end)
+end
+
+-- =============================================================================
+-- 1. Smart Audio Cycle Bridge (# / Ctrl+a)
+-- =============================================================================
 local function solus_cycle_audio()
     local tracks = mp.get_property_native("track-list") or {}
     local audio_tracks = {}
@@ -1447,16 +1753,34 @@ pub fn ensure_solus_audio_lua() -> Option<PathBuf> {
     Some(path)
 }
 
-/// Network transport + bounded demuxer RAM guard flags (no leading `--`).
-pub fn mpv_network_kv_args(
+/// Sanitize a value embedded in `mpv --script-opts=k=v,...` so commas/equals/newlines never corrupt parsing.
+fn sanitize_script_opt(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            ',' | '=' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Network transport + performance-tiered demuxer RAM guard flags (no leading `--`).
+pub fn mpv_network_kv_args_for_perf(
     mode: NetworkMode,
+    perf: PerformanceMode,
     force_ipv4: bool,
     is_local_file: bool,
 ) -> Vec<String> {
+    let (max_bytes, back_bytes) = match perf {
+        PerformanceMode::Eco => ("67108864", "33554432"),          // 64 MiB / 32 MiB
+        PerformanceMode::Auto | PerformanceMode::Balanced => ("167772160", "67108864"), // 160 MiB / 64 MiB
+        PerformanceMode::Reference4K => ("268435456", "100663296"), // 256 MiB / 96 MiB
+    };
     let mut kv = vec![
         "cache=yes".to_string(),
-        "demuxer-max-bytes=167772160".to_string(),     // 160 MiB forward buffer
-        "demuxer-max-back-bytes=67108864".to_string(), // 64 MiB rewind cushion
+        format!("demuxer-max-bytes={max_bytes}"),
+        format!("demuxer-max-back-bytes={back_bytes}"),
         "demuxer-seekable-cache=yes".to_string(),
     ];
     if is_local_file {
@@ -1483,6 +1807,15 @@ pub fn mpv_network_kv_args(
         kv.push("ytdl-raw-options-append=force-ipv4=".to_string());
     }
     kv
+}
+
+/// Network transport + bounded demuxer RAM guard flags (no leading `--`).
+pub fn mpv_network_kv_args(
+    mode: NetworkMode,
+    force_ipv4: bool,
+    is_local_file: bool,
+) -> Vec<String> {
+    mpv_network_kv_args_for_perf(mode, PerformanceMode::Balanced, force_ipv4, is_local_file)
 }
 
 /// Legacy `--`-prefixed wrapper preserved for network diagnostics & tests.
@@ -1541,13 +1874,13 @@ pub fn shared_mpv_kv_flags(
     }
 
     let ui_mode_opt = if opts.is_sprout { "sprout" } else { "savage" };
+    let mut script_opt_parts = vec![format!("solus_ui_mode={ui_mode_opt}")];
     if opts.video_display_mode.is_gpu_overlay() {
         global_kv.push("fullscreen=no".to_string());
         global_kv.push("ontop=yes".to_string());
         global_kv.push("border=no".to_string());
         global_kv.push("keepaspect-window=yes".to_string());
         global_kv.push("geometry=48%x48%-12-12".to_string());
-        global_kv.push(format!("script-opts=solus_ui_mode={ui_mode_opt}"));
     } else if opts.auto_pip {
         global_kv.push("fullscreen=no".to_string());
         global_kv.push("ontop=yes".to_string());
@@ -1555,15 +1888,37 @@ pub fn shared_mpv_kv_flags(
         global_kv.push("keepaspect-window=yes".to_string());
         global_kv.push("window-scale=0.30".to_string());
         global_kv.push("geometry=30%x30%-24-24".to_string());
-        global_kv.push(format!("script-opts=solus_auto_pip=1,solus_ui_mode={ui_mode_opt}"));
-    } else {
-        if opts.auto_fullscreen {
-            global_kv.push("fullscreen=yes".to_string());
-        }
-        global_kv.push(format!("script-opts=solus_ui_mode={ui_mode_opt}"));
+        script_opt_parts.push("solus_auto_pip=1".to_string());
+    } else if opts.auto_fullscreen {
+        global_kv.push("fullscreen=yes".to_string());
     }
+    if let Some(ref card_dir) = opts.loading_art_dir {
+        if !card_dir.trim().is_empty() {
+            script_opt_parts.push(format!("solus_card_dir={}", sanitize_script_opt(card_dir)));
+            script_opt_parts.push(format!(
+                "solus_card_count={}",
+                crate::services::loading_art::Y2K_ART_COUNT
+            ));
+            script_opt_parts.push(format!(
+                "solus_card_idx={}",
+                opts.loading_variant_idx % crate::services::loading_art::Y2K_ART_COUNT
+            ));
+            script_opt_parts.push(format!("solus_title={}", sanitize_script_opt(&opts.title)));
+            script_opt_parts.push(format!("solus_ep={}", opts.episode));
+            script_opt_parts.push(format!(
+                "solus_quality={}",
+                sanitize_script_opt(&opts.quality).to_ascii_uppercase()
+            ));
+        }
+    }
+    global_kv.push(format!("script-opts={}", script_opt_parts.join(",")));
 
-    global_kv.extend(mpv_network_kv_args(opts.network_mode, opts.force_ipv4, is_local_file));
+    global_kv.extend(mpv_network_kv_args_for_perf(
+        opts.network_mode,
+        opts.performance_mode,
+        opts.force_ipv4,
+        is_local_file,
+    ));
     global_kv.extend(mpv_direct_mp4_resilience_kv_args(direct_url));
 
     let has_shaders = opts.glsl_shaders.as_deref().is_some_and(|s| !s.is_empty());
@@ -2120,6 +2475,8 @@ mod tests {
             glsl_shaders: None,
             sub_style: None,
             loading_image: None,
+            loading_art_dir: None,
+            loading_variant_idx: 0,
             sub_delay_ms: 0,
             subtitles_disabled: false,
             network_mode: NetworkMode::Normal,
@@ -2272,5 +2629,6 @@ mod tests {
         let pip_pos = lua_text.find("solus-pip-sync").expect("pip handler missing");
         assert!(fwd_pos < pip_pos && fwd_pos < thermal_pos);
         assert!(lua_text.contains(r#"mp.add_forced_key_binding("i", "solus-toggle-hud", toggle_info_hud)"#));
+        assert!(lua_text.contains("overlay-add") && lua_text.contains("solus_card_dir"));
     }
 }

@@ -1337,6 +1337,8 @@ async fn main() -> anyhow::Result<()> {
                         sub_delay_ms: state.subtitle_delay_ms,
                         subtitles_disabled,
                         loading_image: None,
+                        loading_art_dir: None,
+                        loading_variant_idx: 0,
                         network_mode: state.network_mode,
                         force_ipv4: cfg.force_ipv4,
                         auto_fullscreen: cfg.auto_fullscreen,
@@ -1949,11 +1951,15 @@ async fn main() -> anyhow::Result<()> {
                         state.pending_master_url = info.master_url;
 
                         api::subtitles::sort_providers_for_sub_lang(&mut state.playback_providers, &pref_sub);
-                        if let Some(ref pid) = prev_prov_id {
-                            if let Some(idx) = state.playback_providers.iter().position(|p| &p.id == pid) {
-                                state.playback_provider_cursor = idx;
+                        if state.playback_provider_user_locked {
+                            if let Some(ref pid) = prev_prov_id {
+                                if let Some(idx) = state.playback_providers.iter().position(|p| &p.id == pid) {
+                                    state.playback_provider_cursor = idx;
+                                }
                             }
                         } else {
+                            // Auto-upgrade default selection to the highest-ranked fast CDN provider
+                            // (e.g. MegaPlay / Vidmoly) as soon as it resolves!
                             state.playback_provider_cursor = 0;
                         }
                         state.playback_quality_cursor = state
@@ -2012,6 +2018,14 @@ async fn main() -> anyhow::Result<()> {
                             cfg.default_sub_lang.clone()
                         };
 
+                        let prev_locked_pid = if state.playback_provider_user_locked {
+                            state
+                                .playback_providers
+                                .get(state.playback_provider_cursor)
+                                .map(|p| p.id.clone())
+                        } else {
+                            None
+                        };
                         api::subtitles::SubtitleOption::ensure_none_option_first(&mut info.subtitles);
                         state.playback_qualities = info.qualities;
                         state.playback_sub_languages = info.subtitles;
@@ -2031,6 +2045,13 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or(0);
 
                         api::subtitles::sort_providers_for_sub_lang(&mut state.playback_providers, &pref_sub);
+                        if let Some(ref pid) = prev_locked_pid {
+                            if let Some(idx) = state.playback_providers.iter().position(|p| &p.id == pid) {
+                                state.playback_provider_cursor = idx;
+                            }
+                        } else {
+                            state.playback_provider_cursor = 0;
+                        }
                         let (sub_idx, _) =
                             api::subtitles::SubtitleOption::select_index_with_english_fallback(
                                 &state.playback_sub_languages,
@@ -4496,6 +4517,7 @@ async fn handle_mouse(
                         1 => {
                             if state.playback_provider_cursor + 1 < state.playback_providers.len() {
                                 state.playback_provider_cursor += 1;
+                                state.playback_provider_user_locked = true;
                                 state.sync_active_provider();
                                 true
                             } else { false }
@@ -4594,6 +4616,7 @@ async fn handle_mouse(
                         }
                         1 => {
                             state.playback_provider_cursor = state.playback_provider_cursor.saturating_sub(1);
+                            state.playback_provider_user_locked = true;
                             state.sync_active_provider();
                             true
                         }
@@ -5093,6 +5116,7 @@ async fn handle_mouse(
                                 }
                                 1 if rel_item_row < state.playback_providers.len() => {
                                     state.playback_provider_cursor = rel_item_row;
+                                    state.playback_provider_user_locked = true;
                                     state.sync_active_provider();
                                 }
                                 2 if rel_item_row < state.playback_qualities.len() => {
@@ -6394,10 +6418,32 @@ fn execute_abr_hot_switch(
         .map(|a| a.display_title().to_string())
         .unwrap_or_else(|| "Solus".to_string());
     let osd_label = format!("{origin}: {}p (~{} kbps)", variant.height, variant.tbr_kbps);
+    let referer_str = state
+        .last_play_options
+        .as_ref()
+        .and_then(|o| o.referer.clone())
+        .unwrap_or_else(|| "https://zokoanime.video/".to_string());
+    let target_url = if let Some(ref proxy) = state.hls_proxy {
+        if services::hls_proxy::is_remote_hls_url(&variant.url) {
+            proxy.wrap_playlist_url(&variant.url, &referer_str)
+        } else {
+            variant.url.clone()
+        }
+    } else {
+        variant.url.clone()
+    };
+    let target_audio = ladder.audio_uri_for(&variant, state.live_playback.is_dub).map(|a| {
+        if let Some(ref proxy) = state.hls_proxy {
+            if services::hls_proxy::is_remote_hls_url(&a) {
+                return proxy.wrap_playlist_url(&a, &referer_str);
+            }
+        }
+        a
+    });
     let req = services::ipc::HotSwitchRequest {
-        new_url: variant.url.clone(),
+        new_url: target_url,
         resume_pos: state.live_playback.last_time_pos,
-        audio_file: ladder.audio_uri_for(&variant, state.live_playback.is_dub),
+        audio_file: target_audio,
         sub_url: state.last_play_options.as_ref().and_then(|o| o.sub_url.clone()),
         subtitles_disabled: state
             .last_play_options
@@ -7213,6 +7259,8 @@ async fn play_offline_library_entry(
         glsl_shaders: None,
         sub_style: Some(cfg.subtitle_style.clone()),
         loading_image: None,
+        loading_art_dir: None,
+        loading_variant_idx: 0,
         sub_delay_ms: state.subtitle_delay_ms,
         subtitles_disabled: false,
         network_mode: state.network_mode,
@@ -7803,6 +7851,7 @@ async fn handle_playback_options(
                 1 => {
                     if state.playback_provider_cursor + 1 < state.playback_providers.len() {
                         state.playback_provider_cursor += 1;
+                        state.playback_provider_user_locked = true;
                         state.sync_active_provider();
                         sync_provider_delay_for_cursor(state, pool).await;
                     }
@@ -7826,6 +7875,7 @@ async fn handle_playback_options(
                 }
                 1 => {
                     state.playback_provider_cursor = state.playback_provider_cursor.saturating_sub(1);
+                    state.playback_provider_user_locked = true;
                     state.sync_active_provider();
                     sync_provider_delay_for_cursor(state, pool).await;
                 }
@@ -8078,6 +8128,8 @@ async fn handle_playback_options(
                             sub_delay_ms: state.subtitle_delay_ms,
                             subtitles_disabled,
                             loading_image: None,
+                            loading_art_dir: None,
+                            loading_variant_idx: 0,
                             network_mode: state.network_mode,
                             force_ipv4: cfg.force_ipv4,
                             auto_fullscreen: cfg.auto_fullscreen,
@@ -11348,6 +11400,8 @@ async fn play_queue_item(
             sub_delay_ms: state.subtitle_delay_ms,
             subtitles_disabled: sub_disabled,
             loading_image: None,
+            loading_art_dir: None,
+            loading_variant_idx: 0,
             network_mode: state.network_mode,
             force_ipv4: cfg.force_ipv4,
             auto_fullscreen: cfg.auto_fullscreen,
@@ -11367,6 +11421,8 @@ async fn play_queue_item(
 
     opts.ipc_socket = None;
     opts.loading_image = None;
+    opts.loading_art_dir = None;
+    opts.loading_variant_idx = 0;
     opts.network_mode = state.network_mode;
     opts.force_ipv4 = cfg.force_ipv4;
     opts.auto_fullscreen = cfg.auto_fullscreen;
@@ -13494,25 +13550,50 @@ async fn wrap_opts_with_hls_proxy_if_needed(
     opts: &mut api::player::PlayOptions,
     needs_proxy: bool,
 ) {
-    if !needs_proxy {
+    let has_remote_hls = opts
+        .stream_url
+        .as_deref()
+        .is_some_and(services::hls_proxy::is_remote_hls_url)
+        || opts
+            .audio_urls
+            .iter()
+            .any(|a| services::hls_proxy::is_remote_hls_url(a));
+    if !needs_proxy && !has_remote_hls {
         return;
     }
+    let lookahead = match opts.network_mode {
+        config::NetworkMode::Normal => 6,
+        config::NetworkMode::CongestedWifi => 4,
+        config::NetworkMode::UltraSaver => 2,
+    };
     if state.hls_proxy.is_none() {
-        if let Ok(srv) = services::hls_proxy::HlsProxyServer::start(cfg.force_ipv4).await {
+        if let Ok(srv) =
+            services::hls_proxy::HlsProxyServer::start_with_lookahead(cfg.force_ipv4, lookahead)
+                .await
+        {
             state.hls_proxy = Some(std::sync::Arc::new(srv));
         }
     }
     let Some(ref proxy) = state.hls_proxy else {
         return;
     };
+    proxy.set_lookahead_depth(lookahead);
     let referer = opts.referer.as_deref().unwrap_or("https://zokoanime.video/");
     if let Some(ref s_url) = opts.stream_url {
-        if s_url.starts_with("http://") || s_url.starts_with("https://") {
+        if services::hls_proxy::is_remote_hls_url(s_url)
+            || (needs_proxy
+                && (s_url.starts_with("http://") || s_url.starts_with("https://"))
+                && !s_url.starts_with("http://127.0.0.1:"))
+        {
             opts.stream_url = Some(proxy.wrap_playlist_url(s_url, referer));
         }
     }
     for aurl in &mut opts.audio_urls {
-        if aurl.starts_with("http://") || aurl.starts_with("https://") {
+        if services::hls_proxy::is_remote_hls_url(aurl)
+            || (needs_proxy
+                && (aurl.starts_with("http://") || aurl.starts_with("https://"))
+                && !aurl.starts_with("http://127.0.0.1:"))
+        {
             *aurl = proxy.wrap_playlist_url(aurl, referer);
         }
     }
@@ -14079,27 +14160,17 @@ async fn start_playback(
         }
     }
 
-    // 5. Generate rotating Y2K loading screen for direct libmpv engines (mpv / mpv.net)
+    // 5. Route all remote HLS streams through the Turbo 6x Parallel-Prefetch Local Proxy
+    wrap_opts_with_hls_proxy_if_needed(state, cfg, &mut opts, false).await;
+
+    // 6. Prepare zero-delay Y2K anime loading overlay for direct libmpv engines (mpv / mpv.net)
     // AniSkip intervals are resolved concurrently by the IPC monitor.
     let mal_id_opt = state.anime_mal_ids.get(&anime_id).copied();
     let (resolved_engine, _) = api::player::resolve_engine_executable(&opts.player);
 
-    // The Y2K loading card is a blocking playlist item (static image for several seconds) that
-    // delays the real stream; only show it for local offline files where startup is instant anyway.
-    let is_remote_stream = opts
-        .stream_url
-        .as_deref()
-        .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
-    if opts.stream_url.is_some()
-        && !is_remote_stream
-        && resolved_engine != config::Player::Celluloid
-        && !opts.video_display_mode.is_terminal_box()
-    {
-        let variant = services::loading_art::next_loading_variant_index();
-        opts.loading_image =
-            services::loading_art::generate_y2k_loading_screen(&title, episode, variant)
-                .map(|p| p.to_string_lossy().into_owned());
-    }
+    // Never prepend a blocking static playlist image; instead use the zero-delay GPU overlay
+    // pack so the Y2K art appears immediately at 0ms while mpv connects and dismisses on frame 1.
+    opts.loading_image = None;
     let has_loading_screen = opts.loading_image.is_some();
 
     state.terminal_video.reset();
@@ -14122,6 +14193,15 @@ async fn start_playback(
     let use_piped_terminal_box = opts.video_display_mode.is_terminal_box()
         && !opts.video_display_mode.is_gpu_overlay()
         && opts.stream_url.is_some();
+
+    if opts.stream_url.is_some()
+        && resolved_engine != config::Player::Celluloid
+        && !use_piped_terminal_box
+    {
+        opts.loading_art_dir = services::loading_art::ensure_y2k_portrait_pack()
+            .map(|p| p.to_string_lossy().into_owned());
+        opts.loading_variant_idx = services::loading_art::next_loading_variant_index();
+    }
     let font_size = state.picker.map(|p| p.font_size).unwrap_or((10, 20));
     let (tw, th) = state.last_terminal_size;
     let term_rect = ratatui::layout::Rect::new(0, 0, tw.max(60), th.max(20));

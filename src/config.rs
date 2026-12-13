@@ -156,7 +156,7 @@ impl NetworkMode {
 
     pub fn vod_readahead_secs(&self) -> u32 {
         match self {
-            Self::Normal => 45,
+            Self::Normal => 60,
             Self::CongestedWifi => 120,
             Self::UltraSaver => 180,
         }
@@ -164,7 +164,7 @@ impl NetworkMode {
 
     pub fn vod_cache_pause_wait_secs(&self) -> f64 {
         match self {
-            Self::Normal => 1.5,
+            Self::Normal => 1.0,
             Self::CongestedWifi => 4.5,
             Self::UltraSaver => 6.0,
         }
@@ -2287,9 +2287,10 @@ motion_mode = "future_motion"
         assert_eq!(NetworkMode::CongestedWifi.max_height_cap(), Some(720));
         assert_eq!(NetworkMode::UltraSaver.max_height_cap(), Some(480));
 
-        assert_eq!(NetworkMode::Normal.vod_readahead_secs(), 45);
+        assert_eq!(NetworkMode::Normal.vod_readahead_secs(), 60);
         assert_eq!(NetworkMode::CongestedWifi.vod_readahead_secs(), 120);
         assert_eq!(NetworkMode::UltraSaver.vod_readahead_secs(), 180);
+        assert!((NetworkMode::Normal.vod_cache_pause_wait_secs() - 1.0).abs() < f64::EPSILON);
 
         assert!(!NetworkMode::Normal.use_disk_cache());
         assert!(NetworkMode::CongestedWifi.use_disk_cache());

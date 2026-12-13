@@ -1079,6 +1079,9 @@ pub struct AppState {
     /// Playback options: selected streaming provider index
     pub playback_provider_cursor: usize,
 
+    /// True once the user manually moves/clicks the Provider cursor during the current modal session
+    pub playback_provider_user_locked: bool,
+
     /// Playback options: available media playback engines (mpv, iina, vlc)
     pub playback_players: Vec<crate::config::Player>,
 
@@ -1740,6 +1743,7 @@ impl AppState {
             playback_providers: crate::api::subtitles::default_providers(),
             dub_available: None,
             playback_provider_cursor: 0,
+            playback_provider_user_locked: false,
             playback_focus_column: 0,
             playback_sub_focused: false,
             is_loading_subs: false,
@@ -2787,6 +2791,7 @@ impl AppState {
         self.playback_providers.clear();
         self.dub_available = None;
         self.playback_provider_cursor = 0;
+        self.playback_provider_user_locked = false;
         self.playback_focus_column = 0;
         self.playback_sub_focused = false;
         self.is_loading_subs = true;
