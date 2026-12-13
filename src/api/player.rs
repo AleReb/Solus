@@ -1454,16 +1454,17 @@ pub fn mpv_network_kv_args(
     is_local_file: bool,
 ) -> Vec<String> {
     let mut kv = vec![
-        "demuxer-max-bytes=75497472".to_string(),      // 72 MiB hard RAM cap
-        "demuxer-max-back-bytes=33554432".to_string(), // 32 MiB rewind cushion
+        "cache=yes".to_string(),
+        "demuxer-max-bytes=167772160".to_string(),     // 160 MiB forward buffer
+        "demuxer-max-back-bytes=67108864".to_string(), // 64 MiB rewind cushion
         "demuxer-seekable-cache=yes".to_string(),
     ];
     if is_local_file {
         return kv;
     }
     kv.extend([
-        "stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,multiple_requests=1".to_string(),
-        "demuxer-lavf-o=http_persistent=1,http_multiple=1,allowed_extensions=ALL,allowed_segment_extensions=ALL".to_string(),
+        "stream-lavf-o=reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3,reconnect_max_retries=5,multiple_requests=1".to_string(),
+        "demuxer-lavf-o=seg_max_retry=3,http_persistent=1,http_multiple=1,allowed_extensions=ALL,allowed_segment_extensions=ALL".to_string(),
         format!("hls-bitrate={}", mode.hls_bitrate_cap()),
         format!("demuxer-readahead-secs={}", mode.vod_readahead_secs()),
         "cache-pause-initial=yes".to_string(),
@@ -2186,7 +2187,7 @@ mod tests {
         assert!(mpv_args.contains(&"--cscale=bilinear".to_string()));
         assert!(mpv_args.contains(&"--deband=yes".to_string()));
         assert!(mpv_args.contains(&"--tscale=oversample".to_string()));
-        assert!(mpv_args.contains(&"--demuxer-max-bytes=75497472".to_string()));
+        assert!(mpv_args.contains(&"--demuxer-max-bytes=167772160".to_string()));
 
         assert!(celluloid_args.contains(&"--new-window".to_string()));
         assert!(celluloid_args.contains(&"--mpv-glsl-shaders=/shaders/01.glsl:/shaders/02.glsl".to_string()));

@@ -164,7 +164,7 @@ impl NetworkMode {
 
     pub fn vod_cache_pause_wait_secs(&self) -> f64 {
         match self {
-            Self::Normal => 2.5,
+            Self::Normal => 1.5,
             Self::CongestedWifi => 4.5,
             Self::UltraSaver => 6.0,
         }

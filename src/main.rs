@@ -14084,7 +14084,14 @@ async fn start_playback(
     let mal_id_opt = state.anime_mal_ids.get(&anime_id).copied();
     let (resolved_engine, _) = api::player::resolve_engine_executable(&opts.player);
 
+    // The Y2K loading card is a blocking playlist item (static image for several seconds) that
+    // delays the real stream; only show it for local offline files where startup is instant anyway.
+    let is_remote_stream = opts
+        .stream_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
     if opts.stream_url.is_some()
+        && !is_remote_stream
         && resolved_engine != config::Player::Celluloid
         && !opts.video_display_mode.is_terminal_box()
     {
