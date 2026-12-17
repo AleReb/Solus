@@ -47,7 +47,12 @@ fn format_seconds(seconds: f64) -> String {
 
 /// Render the Target Device Picker modal overlay.
 pub fn render_cast_modal(frame: &mut Frame, state: &AppState) {
-    let area = centered_rect(68, 55, frame.area());
+    let area = crate::state::modal_rect_for(
+        frame.area(),
+        &crate::state::Screen::CastModal,
+        state.modal_proportion,
+        state.is_sprout_mode(),
+    );
     frame.render_widget(Clear, area);
 
     let theme = state.theme();
@@ -106,14 +111,14 @@ pub fn render_cast_modal(frame: &mut Frame, state: &AppState) {
             let (cursor, line_style, badge_style) = if is_selected {
                 (
                     " ❖ ",
-                    Style::default().fg(Color::White).bg(Color::Rgb(35, 40, 58)).add_modifier(Modifier::BOLD),
-                    Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
                 )
             } else {
                 (
                     "   ",
                     Style::default().fg(Color::Rgb(210, 215, 230)),
-                    Style::default().fg(Color::Rgb(140, 140, 160)).bg(Color::Rgb(20, 22, 32)),
+                    Style::default().fg(Color::Rgb(140, 140, 160)),
                 )
             };
 
@@ -234,7 +239,7 @@ pub fn render_cast_deck(frame: &mut Frame, state: &AppState) {
         height: 1,
     };
     let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(theme.primary).bg(Color::Rgb(25, 28, 38)))
+        .gauge_style(Style::default().fg(theme.primary))
         .ratio(ratio)
         .label("");
     frame.render_widget(gauge, gauge_area);

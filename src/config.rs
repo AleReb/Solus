@@ -21,6 +21,16 @@ pub enum Quality {
 }
 
 impl Quality {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "360p" | "p360" => Self::P360,
+            "480p" | "p480" => Self::P480,
+            "720p" | "p720" => Self::P720,
+            "best" => Self::Best,
+            _ => Self::P1080,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Quality::P360  => "360p",
@@ -146,7 +156,7 @@ impl NetworkMode {
 
     pub fn vod_readahead_secs(&self) -> u32 {
         match self {
-            Self::Normal => 45,
+            Self::Normal => 60,
             Self::CongestedWifi => 120,
             Self::UltraSaver => 180,
         }
@@ -154,7 +164,7 @@ impl NetworkMode {
 
     pub fn vod_cache_pause_wait_secs(&self) -> f64 {
         match self {
-            Self::Normal => 2.5,
+            Self::Normal => 1.0,
             Self::CongestedWifi => 4.5,
             Self::UltraSaver => 6.0,
         }
@@ -169,14 +179,6 @@ impl NetworkMode {
             Self::Normal => 15,
             Self::CongestedWifi => 12,
             Self::UltraSaver => 10,
-        }
-    }
-
-    pub fn vlc_network_caching_ms(&self) -> u32 {
-        match self {
-            Self::Normal => 3000,
-            Self::CongestedWifi => 8000,
-            Self::UltraSaver => 12000,
         }
     }
 
@@ -205,23 +207,274 @@ pub enum AudioMode {
     Dub,
 }
 
-/// Video player to use
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+impl AudioMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("dub") {
+            Self::Dub
+        } else {
+            Self::Sub
+        }
+    }
+}
+
+/// Unified `libmpv` video player engine selector (`Auto-Best`, `mpv`, `mpv.net`, `Celluloid`).
+/// Legacy `"iina"` / `"vlc"` config entries transparently migrate to `Player::AutoBest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Player {
     #[default]
+    AutoBest,
     Mpv,
-    Iina,
-    Vlc,
+    MpvNet,
+    Celluloid,
 }
 
 impl Player {
+    pub const ALL: [Player; 4] = [
+        Player::AutoBest,
+        Player::Mpv,
+        Player::MpvNet,
+        Player::Celluloid,
+    ];
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mpv" => Self::Mpv,
+            "mpv.net" | "mpvnet" => Self::MpvNet,
+            "celluloid" => Self::Celluloid,
+            // "auto", "auto-best", "autobest", and legacy "iina" / "vlc"
+            _ => Self::AutoBest,
+        }
+    }
+
+    /// Legacy-compatible `player` key string readable by older Solus builds (`"mpv"`).
+    pub fn legacy_config_str(&self) -> &'static str {
+        "mpv"
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         match self {
+            Player::AutoBest => "auto-best",
             Player::Mpv => "mpv",
-            Player::Iina => "iina",
-            Player::Vlc => "vlc",
+            Player::MpvNet => "mpv.net",
+            Player::Celluloid => "celluloid",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Player::AutoBest => "Auto-Best",
+            Player::Mpv => "mpv",
+            Player::MpvNet => "mpv.net",
+            Player::Celluloid => "Celluloid",
+        }
+    }
+
+    pub fn parity_badge(&self) -> &'static str {
+        match self {
+            Player::AutoBest => "Auto-Best (libmpv)",
+            Player::Mpv => "100% Universal",
+            Player::MpvNet => "Win 99%",
+            Player::Celluloid => "Linux GTK 95%",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::AutoBest => Self::Mpv,
+            Self::Mpv => Self::MpvNet,
+            Self::MpvNet => Self::Celluloid,
+            Self::Celluloid => Self::AutoBest,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn prev(self) -> Self {
+        match self {
+            Self::AutoBest => Self::Celluloid,
+            Self::Mpv => Self::AutoBest,
+            Self::MpvNet => Self::Mpv,
+            Self::Celluloid => Self::MpvNet,
+        }
+    }
+}
+
+impl Serialize for Player {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Player {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer).unwrap_or_else(|_| "auto-best".to_string());
+        Ok(Self::from_str_lossy(&s))
+    }
+}
+
+/// GPU mastering & thermal efficiency profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PerformanceMode {
+    Auto,
+    Eco,
+    #[default]
+    Balanced,
+    Reference4K,
+}
+
+impl PerformanceMode {
+    pub const ALL: [PerformanceMode; 4] = [
+        PerformanceMode::Auto,
+        PerformanceMode::Eco,
+        PerformanceMode::Balanced,
+        PerformanceMode::Reference4K,
+    ];
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "eco" => Self::Eco,
+            "reference4_k" | "reference4k" | "reference_4k" | "ref4k" => Self::Reference4K,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Thermal)",
+            Self::Eco => "Eco",
+            Self::Balanced => "Balanced",
+            Self::Reference4K => "Reference 4K",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Eco => "ECO",
+            Self::Balanced => "BALANCED",
+            Self::Reference4K => "REF 4K",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Eco,
+            Self::Eco => Self::Balanced,
+            Self::Balanced => Self::Reference4K,
+            Self::Reference4K => Self::Auto,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Auto => Self::Reference4K,
+            Self::Eco => Self::Auto,
+            Self::Balanced => Self::Eco,
+            Self::Reference4K => Self::Balanced,
+        }
+    }
+}
+
+/// Hardware debanding tier eliminating 8-bit dark-scene contour banding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DebandMode {
+    #[default]
+    Auto,
+    Off,
+    Strong,
+}
+
+impl DebandMode {
+    pub const ALL: [DebandMode; 3] = [DebandMode::Auto, DebandMode::Off, DebandMode::Strong];
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Self::Off,
+            "strong" => Self::Strong,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (1-Pass)",
+            Self::Off => "Off",
+            Self::Strong => "Strong (2-Pass)",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Auto => "1x",
+            Self::Off => "OFF",
+            Self::Strong => "2x",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Strong,
+            Self::Strong => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+}
+
+/// 24fps anime camera panning cadence & temporal interpolation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionMode {
+    #[default]
+    Off,
+    Cadence,
+    Smooth,
+}
+
+impl MotionMode {
+    pub const ALL: [MotionMode; 3] = [MotionMode::Off, MotionMode::Cadence, MotionMode::Smooth];
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cadence" => Self::Cadence,
+            "smooth" => Self::Smooth,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Native 24p)",
+            Self::Cadence => "Cadence (24->60)",
+            Self::Smooth => "Smooth (120Hz)",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Cadence => "CADENCE",
+            Self::Smooth => "SMOOTH",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Cadence,
+            Self::Cadence => Self::Smooth,
+            Self::Smooth => Self::Off,
         }
     }
 }
@@ -252,7 +505,7 @@ fn default_sub_lang_val() -> String {
 }
 
 fn default_auto_skip_intro() -> bool {
-    true
+    false
 }
 
 fn default_true() -> bool {
@@ -270,6 +523,14 @@ pub enum Anime4KMode {
 }
 
 impl Anime4KMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" | "balanced 2x" => Self::Balanced,
+            "ultra" | "ultra 4k" => Self::Ultra,
+            _ => Self::Off,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Anime4KMode::Off => "off",
@@ -287,8 +548,651 @@ fn default_active_profile() -> String {
     "default".to_string()
 }
 
-/// Root config struct — persisted to ~/.config/ani-tui/config.toml
+fn de_lossy_quality<'de, D>(deserializer: D) -> std::result::Result<Quality, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "1080p".to_string());
+    Ok(Quality::from_str_lossy(&s))
+}
+
+fn de_lossy_audio<'de, D>(deserializer: D) -> std::result::Result<AudioMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "sub".to_string());
+    Ok(AudioMode::from_str_lossy(&s))
+}
+
+fn de_lossy_player_opt<'de, D>(deserializer: D) -> std::result::Result<Option<Player>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer).ok().flatten();
+    Ok(opt.map(|s| Player::from_str_lossy(&s)))
+}
+
+fn de_lossy_anime4k<'de, D>(deserializer: D) -> std::result::Result<Anime4KMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "off".to_string());
+    Ok(Anime4KMode::from_str_lossy(&s))
+}
+
+fn de_lossy_network<'de, D>(deserializer: D) -> std::result::Result<NetworkMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "normal".to_string());
+    Ok(NetworkMode::from_str_lossy(&s))
+}
+
+fn de_lossy_perf<'de, D>(deserializer: D) -> std::result::Result<PerformanceMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "balanced".to_string());
+    Ok(PerformanceMode::from_str_lossy(&s))
+}
+
+fn de_lossy_deband<'de, D>(deserializer: D) -> std::result::Result<DebandMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "auto".to_string());
+    Ok(DebandMode::from_str_lossy(&s))
+}
+
+fn de_lossy_motion<'de, D>(deserializer: D) -> std::result::Result<MotionMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer).unwrap_or_else(|_| "off".to_string());
+    Ok(MotionMode::from_str_lossy(&s))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigFile {
+    #[serde(default, deserialize_with = "de_lossy_quality")]
+    pub quality: Quality,
+    #[serde(default, deserialize_with = "de_lossy_audio")]
+    pub audio_mode: AudioMode,
+    #[serde(default)]
+    pub player: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_lossy_player_opt")]
+    pub player_engine: Option<Player>,
+    #[serde(default = "default_sub_lang_val")]
+    pub default_sub_lang: String,
+    #[serde(default = "default_auto_skip_intro")]
+    pub auto_skip_intro: bool,
+    #[serde(default = "default_anime4k", deserialize_with = "de_lossy_anime4k")]
+    pub anime4k_mode: Anime4KMode,
+    #[serde(default)]
+    pub ambilight_enabled: bool,
+    #[serde(default)]
+    pub update: UpdateConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
+    #[serde(default)]
+    pub subtitle_style: crate::services::substyler::SubtitleStyleConfig,
+    #[serde(default)]
+    pub remote: RemoteConfig,
+    #[serde(default)]
+    pub cast: CastConfig,
+    #[serde(default)]
+    pub trackers: TrackersConfig,
+    #[serde(default = "default_active_profile")]
+    pub active_profile: String,
+    #[serde(default)]
+    pub config_version: u32,
+    #[serde(default, deserialize_with = "de_lossy_network")]
+    pub network_mode: NetworkMode,
+    #[serde(default)]
+    pub force_ipv4: bool,
+    #[serde(default = "default_true")]
+    pub auto_abr_downshift: bool,
+    #[serde(default)]
+    pub auto_fullscreen: bool,
+    #[serde(default)]
+    pub auto_pip: bool,
+    #[serde(default, deserialize_with = "de_lossy_perf")]
+    pub performance_mode: PerformanceMode,
+    #[serde(default, deserialize_with = "de_lossy_deband")]
+    pub deband_mode: DebandMode,
+    #[serde(default, deserialize_with = "de_lossy_motion")]
+    pub motion_mode: MotionMode,
+    #[serde(default)]
+    pub ui_mode: UiMode,
+    #[serde(default)]
+    pub poster_size: PosterSize,
+    #[serde(default)]
+    pub home_rows: HomeRows,
+    #[serde(default)]
+    pub modal_proportion: ModalProportion,
+    #[serde(default)]
+    pub hwdec_mode: HwdecMode,
+    #[serde(default)]
+    pub thumbnail_style: ThumbnailStyle,
+    #[serde(default)]
+    pub video_display_mode: VideoDisplayMode,
+    #[serde(default = "default_download_fragments")]
+    pub download_concurrent_fragments: u8,
+    #[serde(default)]
+    pub download_rate_limit: Option<String>,
+    #[serde(default)]
+    pub download_dir_override: Option<String>,
+}
+
+impl From<Config> for ConfigFile {
+    fn from(c: Config) -> Self {
+        Self {
+            quality: c.quality,
+            audio_mode: c.audio_mode,
+            // Always write a legacy-safe player variant ("mpv") so older binaries never fail TOML parsing,
+            // while persisting the exact libmpv selector in `player_engine`.
+            player: c.player.legacy_config_str().to_string(),
+            player_engine: Some(c.player),
+            default_sub_lang: c.default_sub_lang,
+            auto_skip_intro: c.auto_skip_intro,
+            anime4k_mode: c.anime4k_mode,
+            ambilight_enabled: c.ambilight_enabled,
+            update: c.update,
+            cache: c.cache,
+            subtitle_style: c.subtitle_style,
+            remote: c.remote,
+            cast: c.cast,
+            trackers: c.trackers,
+            active_profile: c.active_profile,
+            config_version: c.config_version,
+            network_mode: c.network_mode,
+            force_ipv4: c.force_ipv4,
+            auto_abr_downshift: c.auto_abr_downshift,
+            auto_fullscreen: c.auto_fullscreen,
+            auto_pip: c.auto_pip,
+            performance_mode: c.performance_mode,
+            deband_mode: c.deband_mode,
+            motion_mode: c.motion_mode,
+            ui_mode: c.ui_mode,
+            poster_size: c.poster_size,
+            home_rows: c.home_rows,
+            modal_proportion: c.modal_proportion,
+            hwdec_mode: c.hwdec_mode,
+            thumbnail_style: c.thumbnail_style,
+            video_display_mode: c.video_display_mode,
+            download_concurrent_fragments: c.download_concurrent_fragments,
+            download_rate_limit: c.download_rate_limit,
+            download_dir_override: c.download_dir_override,
+        }
+    }
+}
+
+impl From<ConfigFile> for Config {
+    fn from(f: ConfigFile) -> Self {
+        let player = f
+            .player_engine
+            .unwrap_or_else(|| Player::from_str_lossy(&f.player));
+        Self {
+            quality: f.quality,
+            audio_mode: f.audio_mode,
+            player,
+            default_sub_lang: f.default_sub_lang,
+            auto_skip_intro: f.auto_skip_intro,
+            anime4k_mode: f.anime4k_mode,
+            ambilight_enabled: f.ambilight_enabled,
+            update: f.update,
+            cache: f.cache,
+            subtitle_style: f.subtitle_style,
+            remote: f.remote,
+            cast: f.cast,
+            trackers: f.trackers,
+            active_profile: f.active_profile,
+            config_version: f.config_version,
+            network_mode: f.network_mode,
+            force_ipv4: f.force_ipv4,
+            auto_abr_downshift: f.auto_abr_downshift,
+            auto_fullscreen: f.auto_fullscreen,
+            auto_pip: f.auto_pip,
+            performance_mode: f.performance_mode,
+            deband_mode: f.deband_mode,
+            motion_mode: f.motion_mode,
+            ui_mode: f.ui_mode,
+            poster_size: f.poster_size,
+            home_rows: f.home_rows,
+            modal_proportion: f.modal_proportion,
+            hwdec_mode: f.hwdec_mode,
+            thumbnail_style: f.thumbnail_style,
+            video_display_mode: f.video_display_mode,
+            download_concurrent_fragments: f.download_concurrent_fragments,
+            download_rate_limit: f.download_rate_limit,
+            download_dir_override: f.download_dir_override,
+        }
+    }
+}
+
+/// Where and how anime episodes are displayed when launched from Solus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoDisplayMode {
+    #[default]
+    NativeWindow,
+    TerminalBoxAuto,
+    GpuSplitOverlay,
+    TerminalBoxRetro,
+    TerminalBoxHalfblock,
+}
+
+impl VideoDisplayMode {
+    pub const ALL: [Self; 5] = [
+        Self::NativeWindow,
+        Self::TerminalBoxAuto,
+        Self::GpuSplitOverlay,
+        Self::TerminalBoxRetro,
+        Self::TerminalBoxHalfblock,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::NativeWindow => 0,
+            Self::TerminalBoxAuto => 1,
+            Self::GpuSplitOverlay => 2,
+            Self::TerminalBoxRetro => 3,
+            Self::TerminalBoxHalfblock => 4,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 5 {
+            0 => Self::NativeWindow,
+            1 => Self::TerminalBoxAuto,
+            2 => Self::GpuSplitOverlay,
+            3 => Self::TerminalBoxRetro,
+            _ => Self::TerminalBoxHalfblock,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 5)
+        } else {
+            Self::from_idx((i + 4) % 5)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NativeWindow => "Native Window",
+            Self::TerminalBoxAuto => "Terminal Box",
+            Self::GpuSplitOverlay => "GPU Split Overlay",
+            Self::TerminalBoxRetro => "Retro Term Box",
+            Self::TerminalBoxHalfblock => "Half-Block Box",
+        }
+    }
+
+    pub const fn is_terminal_box(self) -> bool {
+        !matches!(self, Self::NativeWindow)
+    }
+
+    pub const fn is_gpu_overlay(self) -> bool {
+        matches!(self, Self::GpuSplitOverlay)
+    }
+}
+
+/// Visual rendering style for anime covers & episode thumbnails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailStyle {
+    #[default]
+    FullHd,
+    RetroCrisp,
+    RetroLoFi,
+    ClassicHalfblock,
+}
+
+impl ThumbnailStyle {
+    pub const ALL: [Self; 4] = [
+        Self::FullHd,
+        Self::RetroCrisp,
+        Self::RetroLoFi,
+        Self::ClassicHalfblock,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::FullHd => 0,
+            Self::RetroCrisp => 1,
+            Self::RetroLoFi => 2,
+            Self::ClassicHalfblock => 3,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 4 {
+            0 => Self::FullHd,
+            1 => Self::RetroCrisp,
+            2 => Self::RetroLoFi,
+            _ => Self::ClassicHalfblock,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 4)
+        } else {
+            Self::from_idx((i + 3) % 4)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullHd => "Full HD",
+            Self::RetroCrisp => "Retro Crisp",
+            Self::RetroLoFi => "Retro Lo-Fi",
+            Self::ClassicHalfblock => "Classic Halfblock",
+        }
+    }
+}
+
+/// Cross-platform `mpv` video decoding recipe resolved against probed hardware capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HwdecMode {
+    #[default]
+    AutoZeroCopy,
+    #[serde(alias = "video_toolbox")]
+    FullGpu,
+    AutoSafe,
+    CpuSmoothQueue,
+    Off,
+}
+
+impl HwdecMode {
+    pub const ALL: [Self; 5] = [
+        Self::AutoZeroCopy,
+        Self::FullGpu,
+        Self::AutoSafe,
+        Self::CpuSmoothQueue,
+        Self::Off,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::AutoZeroCopy => 0,
+            Self::FullGpu => 1,
+            Self::AutoSafe => 2,
+            Self::CpuSmoothQueue => 3,
+            Self::Off => 4,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 5 {
+            0 => Self::AutoZeroCopy,
+            1 => Self::FullGpu,
+            2 => Self::AutoSafe,
+            3 => Self::CpuSmoothQueue,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 5)
+        } else {
+            Self::from_idx((i + 4) % 5)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoZeroCopy => "Auto Optimal",
+            Self::FullGpu => "Full GPU (Vulkan First)",
+            Self::AutoSafe => "Safe Compatibility",
+            Self::CpuSmoothQueue => "Smooth CPU Queue",
+            Self::Off => "Exact CPU (Reference)",
+        }
+    }
+
+    /// Resolve this decoding recipe against an explicit device profile and player capabilities.
+    pub fn resolve_mpv_hwdec(
+        self,
+        dev: &crate::services::platform::DeviceProfile,
+        caps: &crate::services::platform::PlayerCapabilities,
+    ) -> &'static str {
+        match self {
+            Self::AutoZeroCopy => {
+                if !dev.has_any_hw_decode() && caps.has_vd_queue {
+                    "no"
+                } else {
+                    dev.recommended_hwdec
+                }
+            }
+            Self::FullGpu => match dev.os_label.as_str() {
+                "macOS" => "videotoolbox",
+                "Windows" => {
+                    if caps.has_vulkan {
+                        "vulkan,d3d11va,auto-safe"
+                    } else {
+                        "d3d11va,auto-safe"
+                    }
+                }
+                _ => match dev.gpu_vendor {
+                    crate::services::platform::GpuVendor::Nvidia => "nvdec,vulkan,vaapi,auto-safe",
+                    crate::services::platform::GpuVendor::Apple => "vaapi,auto-safe",
+                    _ => {
+                        if caps.has_vulkan {
+                            "vulkan,vaapi,auto-safe"
+                        } else {
+                            "vaapi,auto-safe"
+                        }
+                    }
+                },
+            },
+            Self::AutoSafe => "auto-safe",
+            Self::CpuSmoothQueue | Self::Off => "no",
+        }
+    }
+
+    /// Whether this recipe should enable mpv's asynchronous video-decoder frame queue (`vd-queue-enable=yes`).
+    pub fn uses_vd_queue(
+        self,
+        dev: &crate::services::platform::DeviceProfile,
+        caps: &crate::services::platform::PlayerCapabilities,
+    ) -> bool {
+        caps.has_vd_queue
+            && match self {
+                Self::CpuSmoothQueue => true,
+                Self::AutoZeroCopy => !dev.has_any_hw_decode(),
+                _ => false,
+            }
+    }
+}
+
+/// Outer modal proportion preset for Settings, Playback, Download Manager & utility overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalProportion {
+    /// Content-fitted proportions eliminating dead space on macOS Kitty / Retina / 4K displays.
+    #[default]
+    #[serde(alias = "compact", alias = "snug")]
+    Fitted,
+    /// Extra breathing room for tall or ultrawide displays without unbounded sprawl.
+    #[serde(alias = "medium", alias = "comfort")]
+    Balanced,
+    /// Legacy spacious proportions (classic Solus sizing).
+    #[serde(alias = "spacious", alias = "legacy", alias = "large")]
+    Classic,
+}
+
+impl ModalProportion {
+    pub const ALL: [Self; 3] = [Self::Fitted, Self::Balanced, Self::Classic];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fitted => 0,
+            Self::Balanced => 1,
+            Self::Classic => 2,
+        }
+    }
+
+    pub const fn from_idx(idx: usize) -> Self {
+        match idx % 3 {
+            0 => Self::Fitted,
+            1 => Self::Balanced,
+            _ => Self::Classic,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fitted => "Fitted",
+            Self::Balanced => "Balanced",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Fitted => "Content-fitted, zero dead space on Retina/4K",
+            Self::Balanced => "Extra breathing room for tall displays",
+            Self::Classic => "Legacy spacious modal sizing",
+        }
+    }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        let i = self.index();
+        if forward {
+            Self::from_idx((i + 1) % 3)
+        } else {
+            Self::from_idx((i + 2) % 3)
+        }
+    }
+}
+
+/// User-selectable interface complexity mode (`Sprout` = clean beginner presets, `Savage` = full power-user hub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    #[default]
+    #[serde(alias = "lite", alias = "simple")]
+    Sprout,
+    #[serde(alias = "pro", alias = "advanced")]
+    Savage,
+}
+
+impl UiMode {
+    pub fn is_lite(self) -> bool {
+        matches!(self, Self::Sprout)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sprout => "Sprout",
+            Self::Savage => "Savage",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Sprout => Self::Savage,
+            Self::Savage => Self::Sprout,
+        }
+    }
+}
+
+/// User-selectable thumbnail card sizing preset on the Home screen (both Sprout & Savage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PosterSize {
+    #[default]
+    Auto,
+    Compact,
+    Standard,
+    Large,
+}
+
+impl PosterSize {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Compact, Self::Standard, Self::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn from_idx(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Auto)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let cur = self.index();
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        Self::ALL[next]
+    }
+}
+
+/// User-selectable number of visible Home shelf/gallery rows (both Sprout & Savage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeRows {
+    #[default]
+    Auto,
+    One,
+    Two,
+    Three,
+}
+
+impl HomeRows {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::One, Self::Two, Self::Three];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::One => "1 Row",
+            Self::Two => "2 Rows",
+            Self::Three => "3 Rows",
+        }
+    }
+
+    pub fn count(self) -> Option<usize> {
+        match self {
+            Self::Auto => None,
+            Self::One => Some(1),
+            Self::Two => Some(2),
+            Self::Three => Some(3),
+        }
+    }
+
+    pub fn from_idx(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Auto)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let cur = self.index();
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        Self::ALL[next]
+    }
+}
+
+/// Root config struct — persisted to ~/.config/solus/config.toml
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "ConfigFile", into = "ConfigFile")]
 pub struct Config {
     pub quality:          Quality,
     pub audio_mode:       AudioMode,
@@ -322,18 +1226,61 @@ pub struct Config {
     /// Network resilience profile (Normal, CongestedWifi, UltraSaver)
     #[serde(default)]
     pub network_mode:     NetworkMode,
-    /// Force IPv4 socket binding for HTTP / yt-dlp / VLC requests
+    /// Force IPv4 socket binding for HTTP / yt-dlp / libmpv network requests
     #[serde(default)]
     pub force_ipv4:       bool,
     /// Enable automatic HLS ladder downshift on sustained buffering/stalls
     #[serde(default = "default_true")]
     pub auto_abr_downshift: bool,
-    /// Automatically launch the external video player (mpv / IINA / VLC) in fullscreen mode
+    /// Automatically launch the external libmpv player in fullscreen mode
     #[serde(default)]
     pub auto_fullscreen: bool,
-    /// Automatically launch the external video player in borderless Picture-in-Picture (PiP) corner mode
+    /// Automatically launch the external libmpv player in borderless Picture-in-Picture (PiP) corner mode
     #[serde(default)]
     pub auto_pip: bool,
+    /// GPU mastering & thermal efficiency profile
+    #[serde(default)]
+    pub performance_mode: PerformanceMode,
+    /// Hardware debanding tier (Auto = 1-pass GPU, Off, Strong = 2-pass)
+    #[serde(default)]
+    pub deband_mode: DebandMode,
+    /// 24fps anime camera panning cadence & temporal interpolation mode
+    #[serde(default)]
+    pub motion_mode: MotionMode,
+    /// Interface complexity mode (Sprout = clean presets, Savage = full power controls)
+    #[serde(default)]
+    pub ui_mode: UiMode,
+    /// Home thumbnail poster sizing preset (Auto, Compact, Standard, Large)
+    #[serde(default)]
+    pub poster_size: PosterSize,
+    /// Number of visible Home rows/shelves (Auto, 1 Row, 2 Rows, 3 Rows)
+    #[serde(default)]
+    pub home_rows: HomeRows,
+    /// Outer modal proportion preset (Fitted, Balanced, Classic)
+    #[serde(default)]
+    pub modal_proportion: ModalProportion,
+    /// Cross-platform mpv hardware/software video decoding recipe
+    #[serde(default)]
+    pub hwdec_mode: HwdecMode,
+    /// Visual rendering style for covers & episode thumbnails
+    #[serde(default)]
+    pub thumbnail_style: ThumbnailStyle,
+    /// Where and how anime video plays (Native Window, Terminal Box, GPU Split Overlay, Retro/Half-Block)
+    #[serde(default)]
+    pub video_display_mode: VideoDisplayMode,
+    /// Parallel HLS fragments for offline downloads (2..=16, default 16)
+    #[serde(default = "default_download_fragments")]
+    pub download_concurrent_fragments: u8,
+    /// Optional yt-dlp rate limit (e.g. "5M", "10M", None = unlimited)
+    #[serde(default)]
+    pub download_rate_limit: Option<String>,
+    /// Optional custom vault directory override (default ~/Movies/Solus)
+    #[serde(default)]
+    pub download_dir_override: Option<String>,
+}
+
+fn default_download_fragments() -> u8 {
+    16
 }
 
 impl Default for Config {
@@ -353,12 +1300,25 @@ impl Default for Config {
             cast:             CastConfig::default(),
             trackers:         TrackersConfig::default(),
             active_profile:   default_active_profile(),
-            config_version:   2,
+            config_version:   3,
             network_mode:     NetworkMode::Normal,
             force_ipv4:       false,
             auto_abr_downshift: true,
             auto_fullscreen:  false,
             auto_pip:         false,
+            performance_mode: PerformanceMode::default(),
+            deband_mode:      DebandMode::default(),
+            motion_mode:      MotionMode::default(),
+            ui_mode:          UiMode::default(),
+            poster_size:      PosterSize::default(),
+            home_rows:        HomeRows::default(),
+            modal_proportion: ModalProportion::default(),
+            hwdec_mode:       HwdecMode::default(),
+            thumbnail_style:  ThumbnailStyle::default(),
+            video_display_mode: VideoDisplayMode::default(),
+            download_concurrent_fragments: default_download_fragments(),
+            download_rate_limit: None,
+            download_dir_override: None,
         }
     }
 }
@@ -582,9 +1542,9 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Upgrade legacy v1 defaults once cleanly while preserving explicit future user choices.
+    /// Upgrade legacy v1/v2 defaults once cleanly while preserving explicit future user choices.
     pub fn migrate_legacy_defaults(&mut self) -> bool {
-        if self.config_version >= 2 {
+        if self.config_version >= 3 {
             return false;
         }
         if self.config_version == 0 {
@@ -595,9 +1555,13 @@ impl Config {
                 self.update.check_interval = 0;
             }
         }
-        // Keep Detail screen consistent with the user's chosen `[T]` palette unless explicitly re-enabled
-        self.ambilight_enabled = false;
-        self.config_version = 2;
+        if self.config_version < 2 {
+            // Keep Detail screen consistent with the user's chosen `[T]` palette unless explicitly re-enabled
+            self.ambilight_enabled = false;
+        }
+        // Default auto-skip OFF so users rely on the interactive Skip Intro pill unless explicitly toggled ON
+        self.auto_skip_intro = false;
+        self.config_version = 3;
         true
     }
 
@@ -1094,7 +2058,10 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.quality, Quality::P1080);
         assert_eq!(cfg.audio_mode, AudioMode::Sub);
-        assert_eq!(cfg.player, Player::Mpv);
+        assert_eq!(cfg.player, Player::AutoBest);
+        assert_eq!(cfg.performance_mode, PerformanceMode::Balanced);
+        assert_eq!(cfg.deband_mode, DebandMode::Auto);
+        assert_eq!(cfg.motion_mode, MotionMode::Off);
         assert_eq!(cfg.cache.trending_ttl, 86_400);
         assert_eq!(cfg.cache.stable_ttl, 604_800);
     }
@@ -1107,10 +2074,17 @@ mod tests {
     }
 
     #[test]
-    fn test_player_as_str() {
+    fn test_player_as_str_and_legacy_migration() {
+        assert_eq!(Player::AutoBest.as_str(), "auto-best");
         assert_eq!(Player::Mpv.as_str(), "mpv");
-        assert_eq!(Player::Iina.as_str(), "iina");
-        assert_eq!(Player::Vlc.as_str(), "vlc");
+        assert_eq!(Player::MpvNet.as_str(), "mpv.net");
+        assert_eq!(Player::Celluloid.as_str(), "celluloid");
+
+        assert_eq!(Player::from_str_lossy("iina"), Player::AutoBest);
+        assert_eq!(Player::from_str_lossy("vlc"), Player::AutoBest);
+        assert_eq!(Player::from_str_lossy("mpvnet"), Player::MpvNet);
+        assert_eq!(Player::from_str_lossy("celluloid"), Player::Celluloid);
+        assert_eq!(Player::from_str_lossy("mpv"), Player::Mpv);
     }
 
     #[test]
@@ -1118,7 +2092,7 @@ mod tests {
         let original = Config {
             quality:          Quality::P720,
             audio_mode:       AudioMode::Dub,
-            player:           Player::Iina,
+            player:           Player::Celluloid,
             default_sub_lang: "Arabic".to_string(),
             auto_skip_intro:  true,
             anime4k_mode:     Anime4KMode::Balanced,
@@ -1136,13 +2110,29 @@ mod tests {
             auto_abr_downshift: false,
             auto_fullscreen:  true,
             auto_pip:         false,
+            performance_mode: PerformanceMode::Reference4K,
+            deband_mode:      DebandMode::Strong,
+            motion_mode:      MotionMode::Cadence,
+            ui_mode:          UiMode::Savage,
+            poster_size:      PosterSize::Large,
+            home_rows:        HomeRows::Two,
+            modal_proportion: ModalProportion::Balanced,
+            hwdec_mode:       HwdecMode::FullGpu,
+            thumbnail_style:  ThumbnailStyle::RetroCrisp,
+            video_display_mode: VideoDisplayMode::TerminalBoxAuto,
+            download_concurrent_fragments: 8,
+            download_rate_limit: Some("10M".to_string()),
+            download_dir_override: Some("/tmp/solus-vault".to_string()),
         };
         let serialized   = toml::to_string_pretty(&original).unwrap();
         let deserialized: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(deserialized.ui_mode,          UiMode::Savage);
+        assert_eq!(deserialized.poster_size,      PosterSize::Large);
+        assert_eq!(deserialized.home_rows,        HomeRows::Two);
 
         assert_eq!(deserialized.quality,          Quality::P720);
         assert_eq!(deserialized.audio_mode,       AudioMode::Dub);
-        assert_eq!(deserialized.player,           Player::Iina);
+        assert_eq!(deserialized.player,           Player::Celluloid);
         assert_eq!(deserialized.default_sub_lang, "Arabic");
         assert_eq!(deserialized.anime4k_mode,     Anime4KMode::Balanced);
         assert!(deserialized.ambilight_enabled);
@@ -1150,6 +2140,9 @@ mod tests {
         assert!(deserialized.force_ipv4);
         assert!(!deserialized.auto_abr_downshift);
         assert!(deserialized.auto_fullscreen);
+        assert_eq!(deserialized.performance_mode, PerformanceMode::Reference4K);
+        assert_eq!(deserialized.deband_mode,      DebandMode::Strong);
+        assert_eq!(deserialized.motion_mode,      MotionMode::Cadence);
     }
 
     #[test]
@@ -1227,7 +2220,8 @@ detail_ttl = 3600
         assert!(cfg.update.auto_install);
         assert_eq!(cfg.update.check_interval, 0);
         assert!(!cfg.ambilight_enabled);
-        assert_eq!(cfg.config_version, 2);
+        assert!(!cfg.auto_skip_intro);
+        assert_eq!(cfg.config_version, 3);
 
         // User opting back out after migration must not be overridden on subsequent loads.
         cfg.update.auto_install = false;
@@ -1239,6 +2233,43 @@ detail_ttl = 3600
         assert!(cfg.auto_abr_downshift);
         assert_eq!(cfg.remote.theme_id, "lain-wired");
         assert_eq!(cfg.remote.art_mode, "companion");
+    }
+
+    #[test]
+    fn test_config_serializes_legacy_safe_player_and_preserves_engine() {
+        for engine in Player::ALL {
+            let mut cfg = Config::default();
+            cfg.player = engine;
+            let raw = toml::to_string_pretty(&cfg).unwrap();
+            assert!(
+                raw.contains("player = \"mpv\""),
+                "player field must stay legacy-safe for {:?}: {}",
+                engine,
+                raw
+            );
+            let parsed: Config = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.player, engine);
+        }
+    }
+
+    #[test]
+    fn test_config_deserializes_unknown_enum_values_gracefully() {
+        let odd_toml = r#"
+quality = "4k-ultra-future"
+audio_mode = "unknown"
+player = "unknown-player"
+player_engine = "iina"
+performance_mode = "future_tier"
+deband_mode = "future_deband"
+motion_mode = "future_motion"
+"#;
+        let cfg: Config = toml::from_str(odd_toml).unwrap();
+        assert_eq!(cfg.player, Player::AutoBest);
+        assert_eq!(cfg.quality, Quality::P1080);
+        assert_eq!(cfg.audio_mode, AudioMode::Sub);
+        assert_eq!(cfg.performance_mode, PerformanceMode::Balanced);
+        assert_eq!(cfg.deband_mode, DebandMode::Auto);
+        assert_eq!(cfg.motion_mode, MotionMode::Off);
     }
 
     #[test]
@@ -1256,17 +2287,14 @@ detail_ttl = 3600
         assert_eq!(NetworkMode::CongestedWifi.max_height_cap(), Some(720));
         assert_eq!(NetworkMode::UltraSaver.max_height_cap(), Some(480));
 
-        assert_eq!(NetworkMode::Normal.vod_readahead_secs(), 45);
+        assert_eq!(NetworkMode::Normal.vod_readahead_secs(), 60);
         assert_eq!(NetworkMode::CongestedWifi.vod_readahead_secs(), 120);
         assert_eq!(NetworkMode::UltraSaver.vod_readahead_secs(), 180);
+        assert!((NetworkMode::Normal.vod_cache_pause_wait_secs() - 1.0).abs() < f64::EPSILON);
 
         assert!(!NetworkMode::Normal.use_disk_cache());
         assert!(NetworkMode::CongestedWifi.use_disk_cache());
         assert!(NetworkMode::UltraSaver.use_disk_cache());
-
-        assert_eq!(NetworkMode::Normal.vlc_network_caching_ms(), 3000);
-        assert_eq!(NetworkMode::CongestedWifi.vlc_network_caching_ms(), 8000);
-        assert_eq!(NetworkMode::UltraSaver.vlc_network_caching_ms(), 12000);
 
         assert_eq!(Quality::P1080.clamped_for_network(NetworkMode::Normal), Quality::P1080);
         assert_eq!(Quality::Best.clamped_for_network(NetworkMode::CongestedWifi), Quality::P720);

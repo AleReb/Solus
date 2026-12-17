@@ -1,8 +1,9 @@
 //! Application state — the single source of truth for the TUI.
 
 use crate::db::cache::Anime;
+use ratatui::layout::Rect;
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Which screen is currently active.
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +13,7 @@ pub enum Screen {
     /// Detail screen: full info + episode list for a selected anime
     Detail,
     /// Playback query picker overlay shown on top of Detail
+    #[allow(dead_code)]
     PlaybackQuery,
     /// Playback options overlay shown on top of Detail
     PlaybackOptions,
@@ -243,6 +245,736 @@ struct DetailSnapshot {
 }
 
 /// The full application state passed to every render call.
+/// Target item that the unified right-click (or `.` key) context menu operates on.
+#[derive(Debug, Clone)]
+pub enum ContextTarget {
+    HomeAnime {
+        anime: Anime,
+        row: CategoryRow,
+        index: usize,
+    },
+    DetailEpisode {
+        anime: Anime,
+        episode: u32,
+    },
+    SearchAnime {
+        anime: Anime,
+        index: usize,
+    },
+    QueueItem {
+        index: usize,
+    },
+    SavedPlaylist {
+        index: usize,
+    },
+    SavedPlaylistsEmpty,
+    CalendarItem {
+        anime: Anime,
+        index: usize,
+    },
+}
+
+/// Actions exposed in the unified right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextAction {
+    // Shared / Home / Search / Calendar
+    OpenDetail,
+    PlayOrResume,
+    PlayWithOptions,
+    ToggleWatchlist,
+    EnqueueEpisode,
+    BatchEnqueue,
+    OpenQueueHub,
+    DownloadEpisode,
+    RemoveFromRow,
+    // Detail episode-specific
+    ToggleWatched,
+    CastEpisode,
+    // Session Queue item actions
+    QueuePlayNow,
+    QueueMoveUp,
+    QueueMoveDown,
+    QueueToggleAllSubs,
+    QueueRemoveItem,
+    QueueSaveAsPlaylist,
+    QueueClearAll,
+    // Saved Playlist actions
+    PlaylistLoadReplace,
+    PlaylistAppendQueue,
+    PlaylistExport,
+    PlaylistImport,
+    PlaylistDelete,
+}
+
+/// Active right-click context menu overlay state.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub target: ContextTarget,
+    pub anchor_x: u16,
+    pub anchor_y: u16,
+    pub cursor: usize,
+    pub rect: Rect,
+    pub hitboxes: Vec<(Rect, ContextAction)>,
+}
+
+/// Clickable target inside Settings (`[s]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHit {
+    CategoryTab(usize),
+    Row(usize),
+    DropdownOption(usize),
+    Close,
+}
+
+/// Inline dropdown popover for multi-choice settings
+#[derive(Debug, Clone)]
+pub struct SettingsDropdownState {
+    pub action_id: crate::ui::settings::HubActionId,
+    pub title: String,
+    pub options: Vec<&'static str>,
+    pub current: usize,
+    pub cursor: usize,
+    pub scroll_offset: usize,
+    pub anchor_rect: Rect,
+}
+
+/// Clickable target inside Release Calendar (`[c]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarHit {
+    DayTab(usize),
+    PrevWeek,
+    NextWeek,
+    ToggleTrackedOnly,
+    Entry(usize),
+    OpenDetail,
+    PlayEpisode,
+    ToggleWatchlist,
+    Close,
+}
+
+/// Clickable target inside Anime Detail screen
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailHit {
+    CoverPlay,
+    PlayBtn,
+    WatchlistBtn,
+    OptionsBtn,
+    DownloadBtn,
+    QueueBtn,
+    BatchBtn,
+    CastBtn,
+    SynopsisBtn,
+    MarkWatchedBtn,
+    ToggleEpisodeView,
+    Episode(u32),
+    Related(usize),
+    NotesBtn,
+    HelpBtn,
+    Back,
+}
+
+/// Clickable target inside Trackers / Login Hub (`[L]`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginHit {
+    Tab(usize),
+    AniListOAuth,
+    AniListUsername,
+    AniListDisconnect,
+    MalOAuth,
+    MalUsername,
+    MalDisconnect,
+    SyncAll,
+    Close,
+}
+
+/// Shortcut Guide (`?`) category filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelpCategory {
+    #[default]
+    All,
+    Browsing,
+    Detail,
+    Playback,
+    QueueDownloads,
+    TrackersTools,
+}
+
+impl HelpCategory {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Browsing,
+        Self::Detail,
+        Self::Playback,
+        Self::QueueDownloads,
+        Self::TrackersTools,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Browsing => "Browsing",
+            Self::Detail => "Detail & Eps",
+            Self::Playback => "Playback",
+            Self::QueueDownloads => "Queue & DL",
+            Self::TrackersTools => "Trackers & Tools",
+        }
+    }
+}
+
+/// Priority tier for viewport-driven cover artwork fetching (lower value = higher priority).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CoverPriority {
+    Focused = 0,
+    Visible = 1,
+    Prefetch = 2,
+}
+
+/// Queued cover artwork fetch request emitted during UI render passes and drained by `main.rs`.
+#[derive(Debug, Clone)]
+pub struct CoverRequest {
+    pub anime: Anime,
+    pub priority: CoverPriority,
+}
+
+/// Clickable target in the Home Top Navigation Bar (row 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeTopHit {
+    Shelf(CategoryRow),
+    Search,
+    Settings,
+    Notes,
+    Help,
+    Profile,
+    Login,
+    Theme,
+    ToggleMode,
+}
+
+/// Clickable action pills inside the Savage Command Deck spotlight bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeHeroHit {
+    Play,
+    Watchlist,
+    Details,
+    Resume,
+    Wizard,
+}
+
+/// Clickable target inside Help (`?`) modal
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpHit {
+    SelectCategory(HelpCategory),
+    OpenSearch,
+    OpenQueue,
+    OpenCalendar,
+    OpenWizard,
+    OpenAnalytics,
+    OpenLogin,
+    OpenRemote,
+    OpenProfile,
+    OpenSettings,
+    OpenUpdates,
+    CycleTheme,
+    ToggleUiMode,
+    Quit,
+    Close,
+}
+
+/// Search display layout mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchViewMode {
+    #[default]
+    Grid,
+    Split,
+}
+
+/// Search AniList format filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchFormatFilter {
+    #[default]
+    All,
+    Tv,
+    Movie,
+    Ova,
+    Ona,
+    Special,
+}
+
+impl SearchFormatFilter {
+    pub const ALL: [Self; 6] = [Self::All, Self::Tv, Self::Movie, Self::Ova, Self::Ona, Self::Special];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Tv => "TV",
+            Self::Movie => "Movie",
+            Self::Ova => "OVA",
+            Self::Ona => "ONA",
+            Self::Special => "Special",
+        }
+    }
+    pub fn gql_value(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Tv => Some("TV"),
+            Self::Movie => Some("MOVIE"),
+            Self::Ova => Some("OVA"),
+            Self::Ona => Some("ONA"),
+            Self::Special => Some("SPECIAL"),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Search AniList airing status filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchStatusFilter {
+    #[default]
+    All,
+    Releasing,
+    Finished,
+    Upcoming,
+}
+
+impl SearchStatusFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Releasing, Self::Finished, Self::Upcoming];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Any Status",
+            Self::Releasing => "Airing",
+            Self::Finished => "Finished",
+            Self::Upcoming => "Upcoming",
+        }
+    }
+    pub fn gql_value(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Releasing => Some("RELEASING"),
+            Self::Finished => Some("FINISHED"),
+            Self::Upcoming => Some("NOT_YET_RELEASED"),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Search AniList season filter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSeasonFilter {
+    #[default]
+    All,
+    Winter,
+    Spring,
+    Summer,
+    Fall,
+}
+
+impl SearchSeasonFilter {
+    pub const ALL: [Self; 5] = [Self::All, Self::Winter, Self::Spring, Self::Summer, Self::Fall];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Any Season",
+            Self::Winter => "Winter",
+            Self::Spring => "Spring",
+            Self::Summer => "Summer",
+            Self::Fall => "Fall",
+        }
+    }
+    pub fn gql_value(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Winter => Some("WINTER"),
+            Self::Spring => Some("SPRING"),
+            Self::Summer => Some("SUMMER"),
+            Self::Fall => Some("FALL"),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Search AniList sort order
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSortOrder {
+    #[default]
+    Relevance,
+    Trending,
+    TopRated,
+    Popular,
+    Newest,
+}
+
+impl SearchSortOrder {
+    pub const ALL: [Self; 5] = [Self::Relevance, Self::Trending, Self::TopRated, Self::Popular, Self::Newest];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "Match",
+            Self::Trending => "Trending",
+            Self::TopRated => "Score",
+            Self::Popular => "Popular",
+            Self::Newest => "Newest",
+        }
+    }
+    pub fn gql_value(self, has_query: bool) -> &'static str {
+        match self {
+            Self::Relevance if has_query => "SEARCH_MATCH",
+            Self::Relevance => "TRENDING_DESC",
+            Self::Trending => "TRENDING_DESC",
+            Self::TopRated => "SCORE_DESC",
+            Self::Popular => "POPULARITY_DESC",
+            Self::Newest => "START_DATE_DESC",
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Clickable target inside upgraded Search Engine modal
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchHit {
+    CycleFormat,
+    CycleStatus,
+    CycleSeason,
+    CycleSort,
+    ToggleGenre(&'static str),
+    SetViewMode(SearchViewMode),
+    ClearFilters,
+    SelectResult(usize),
+    Close,
+}
+
+/// 2-Step Offline Anime Downloader state
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadModalStep {
+    #[default]
+    Configure,
+    Progress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadContainer {
+    Mp4,
+    #[default]
+    Mkv,
+}
+
+impl DownloadContainer {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4 (Universal)",
+            Self::Mkv => "MKV (Best for Embedded Subs)",
+        }
+    }
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Mp4 => Self::Mkv,
+            Self::Mkv => Self::Mp4,
+        }
+    }
+}
+
+/// How the chosen subtitle language is packaged with the offline downloaded episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubEmbedMode {
+    #[default]
+    SoftMux,
+    BurnIn,
+    Sidecar,
+    Off,
+}
+
+impl SubEmbedMode {
+    pub const ALL: [Self; 4] = [Self::SoftMux, Self::BurnIn, Self::Sidecar, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoftMux => "Soft-Muxed (Instant · Same Size)",
+            Self::BurnIn  => "Burned-In (Hardsub · Re-encodes)",
+            Self::Sidecar => "Sidecar File (.srt alongside)",
+            Self::Off     => "OFF (No Subtitles)",
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let cur = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+        Self::ALL[next]
+    }
+}
+
+/// Stage of an active background offline episode download/processing job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadStage {
+    #[default]
+    Resolving,
+    Downloading,
+    #[allow(dead_code)]
+    Syncing,
+    Muxing,
+    Burning,
+    Finalizing,
+}
+
+impl DownloadStage {
+    pub fn proc_title(self) -> &'static str {
+        match self {
+            Self::Resolving | Self::Downloading => "2. Subtitle Sync & Processing",
+            Self::Syncing => "2. Zero-Delay Subtitle Sync",
+            Self::Muxing => "2. Lossless Soft-Mux (FFmpeg)",
+            Self::Burning => "2. Hardsub Burn-In (FFmpeg)",
+            Self::Finalizing => "2. Finalizing to Vault",
+        }
+    }
+}
+
+/// Live dual-bar telemetry for an active background offline download + processing job.
+#[derive(Debug, Clone)]
+pub struct ActiveDownloadState {
+    #[allow(dead_code)]
+    pub anime_id:         i64,
+    pub episode:          u32,
+    pub stage:            DownloadStage,
+    pub dl_pct:           f32,
+    pub dl_detail:        String,
+    pub proc_pct:         f32,
+    pub proc_detail:      String,
+    pub needs_processing: bool,
+    pub sub_summary:      String,
+}
+
+/// Layout mode for Solus's In-Terminal Video Box & GPU Split-Screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalVideoLayout {
+    #[default]
+    SplitRight,
+    SplitBottom,
+    Floating,
+}
+
+impl TerminalVideoLayout {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SplitRight => Self::SplitBottom,
+            Self::SplitBottom => Self::Floating,
+            Self::Floating => Self::SplitRight,
+        }
+    }
+
+    pub const fn is_split(self) -> bool {
+        matches!(self, Self::SplitRight | Self::SplitBottom)
+    }
+}
+
+/// Clickable hit target inside the In-Terminal Video Box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalVideoHit {
+    BoxBody,
+    DividerDrag,
+    TitleDrag,
+    ResizeCorner,
+    TogglePlay,
+    ScrubBar(Rect),
+    ToggleLayout,
+    Close,
+}
+
+/// Action inside the right-click context menu for Terminal Video Box / GPU Split Overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalVideoMenuAction {
+    TogglePlay,
+    SetLayout(TerminalVideoLayout),
+    SizePreset(u16),
+    Grow,
+    Shrink,
+    Close,
+}
+
+/// Open right-click context menu state anchored to the Terminal Video Box or divider.
+#[derive(Debug, Clone)]
+pub struct TerminalVideoContextMenu {
+    pub x: u16,
+    pub y: u16,
+    pub cursor: usize,
+    pub hitboxes: Vec<(Rect, TerminalVideoMenuAction)>,
+}
+
+/// Runtime state for Solus's In-Terminal Video Box & GPU Split-Screen overlay.
+pub struct TerminalVideoState {
+    pub active: bool,
+    pub layout: TerminalVideoLayout,
+    pub split_pct: u16,
+    pub width_pct: u16,
+    pub anchor_pos: Option<(u16, u16)>,
+    pub custom_size: Option<(u16, u16)>,
+    pub focused: bool,
+    pub paused: bool,
+    pub is_gpu_overlay: bool,
+    pub title: String,
+    pub slot: std::sync::Arc<crate::services::terminal_video::LatestVideoSlot>,
+    pub reader_abort: Option<tokio::task::AbortHandle>,
+    pub last_video_viewport: Option<Rect>,
+    pub last_kitty_seq: u64,
+    pub last_kitty_area: Option<Rect>,
+    pub kitty_hidden: bool,
+    pub box_rect: Option<Rect>,
+    pub divider_rect: Option<Rect>,
+    pub dragging_divider: bool,
+    pub dragging_move: Option<(u16, u16)>,
+    pub dragging_resize: bool,
+    pub context_menu: Option<TerminalVideoContextMenu>,
+    pub player_pid: Option<u32>,
+    pub last_overlay_rect: Option<Rect>,
+    pub last_overlay_visible: Option<bool>,
+    pub last_overlay_sync: Option<std::time::Instant>,
+    pub overlay_sync_abort: Option<tokio::task::AbortHandle>,
+    pub hitboxes: Vec<(Rect, TerminalVideoHit)>,
+}
+
+impl Default for TerminalVideoState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            layout: TerminalVideoLayout::SplitRight,
+            split_pct: 48,
+            width_pct: 48,
+            anchor_pos: None,
+            custom_size: None,
+            focused: false,
+            paused: false,
+            is_gpu_overlay: false,
+            title: String::new(),
+            slot: std::sync::Arc::new(crate::services::terminal_video::LatestVideoSlot::new()),
+            reader_abort: None,
+            last_video_viewport: None,
+            last_kitty_seq: 0,
+            last_kitty_area: None,
+            kitty_hidden: false,
+            box_rect: None,
+            divider_rect: None,
+            dragging_divider: false,
+            dragging_move: None,
+            dragging_resize: false,
+            context_menu: None,
+            player_pid: None,
+            last_overlay_rect: None,
+            last_overlay_visible: None,
+            last_overlay_sync: None,
+            overlay_sync_abort: None,
+            hitboxes: Vec::new(),
+        }
+    }
+}
+
+impl TerminalVideoState {
+    pub fn replace_overlay_sync(&mut self, handle: tokio::task::AbortHandle) {
+        if let Some(prev) = self.overlay_sync_abort.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    pub fn compute_floating_rect(&self, full_area: Rect, font_size: (u16, u16)) -> Option<Rect> {
+        if full_area.width < 24 || full_area.height < 10 {
+            return None;
+        }
+        let (w, h) = if let Some((cw, ch)) = self.custom_size {
+            (
+                cw.clamp(32, full_area.width.saturating_sub(2).max(32)),
+                ch.clamp(10, full_area.height.saturating_sub(2).max(10)),
+            )
+        } else {
+            let pct = self.width_pct.clamp(28, 94) as u32;
+            let fw = font_size.0.max(1) as f64;
+            let fh = font_size.1.max(1) as f64;
+            let w = ((full_area.width as u32 * pct) / 100)
+                .clamp(34, full_area.width.saturating_sub(2).max(34) as u32) as u16;
+            let inner_w_px = w.saturating_sub(2) as f64 * fw;
+            let inner_h_rows = ((inner_w_px * 9.0 / 16.0) / fh).round() as u16;
+            let h = (inner_h_rows + 3).clamp(10, full_area.height.saturating_sub(2).max(10));
+            (w, h)
+        };
+        let (x, y) = if let Some((ax, ay)) = self.anchor_pos {
+            (
+                ax.min(full_area.right().saturating_sub(w)),
+                ay.min(full_area.bottom().saturating_sub(h)),
+            )
+        } else {
+            (
+                full_area.right().saturating_sub(w + 2),
+                full_area.bottom().saturating_sub(h + 2),
+            )
+        };
+        Some(Rect::new(x, y, w, h))
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(h) = self.reader_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.overlay_sync_abort.take() {
+            h.abort();
+        }
+        self.active = false;
+        self.focused = false;
+        self.paused = false;
+        self.is_gpu_overlay = false;
+        self.title.clear();
+        self.slot = std::sync::Arc::new(crate::services::terminal_video::LatestVideoSlot::new());
+        self.last_video_viewport = None;
+        self.last_kitty_seq = 0;
+        self.last_kitty_area = None;
+        self.kitty_hidden = false;
+        self.box_rect = None;
+        self.divider_rect = None;
+        self.dragging_divider = false;
+        self.dragging_move = None;
+        self.dragging_resize = false;
+        self.context_menu = None;
+        self.player_pid = None;
+        self.last_overlay_rect = None;
+        self.last_overlay_visible = None;
+        self.last_overlay_sync = None;
+        self.hitboxes.clear();
+    }
+}
+
+/// Single episode waiting in the visible background download queue.
+#[derive(Debug, Clone)]
+pub struct QueuedDownloadItem {
+    pub anime:         Anime,
+    pub episode:       u32,
+    pub target_height: Option<u32>,
+    pub embed_mode:    SubEmbedMode,
+    pub use_dub:       bool,
+    pub container_ext: String,
+}
+
+/// Clickable target inside 2-Tab Download Manager & Offline Library modal
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadHit {
+    Tab(usize),
+    Row(usize),
+    StartDownload,
+    ClearQueue,
+    CancelActive,
+    LibraryItem(usize),
+    Close,
+}
+
 pub struct AppState {
     /// Currently active screen
     pub screen:           Screen,
@@ -347,6 +1079,9 @@ pub struct AppState {
     /// Playback options: selected streaming provider index
     pub playback_provider_cursor: usize,
 
+    /// True once the user manually moves/clicks the Provider cursor during the current modal session
+    pub playback_provider_user_locked: bool,
+
     /// Playback options: available media playback engines (mpv, iina, vlc)
     pub playback_players: Vec<crate::config::Player>,
 
@@ -361,6 +1096,9 @@ pub struct AppState {
 
     /// Playback options: whether stream resolutions and subtitles are actively being fetched
     pub is_loading_subs: bool,
+
+    /// Playback options: true while at least one provider is ready and slower mirrors / sub checks continue
+    pub is_probing_more_sources: bool,
 
     /// Playback options: direct master m3u8 URL if resolved
     pub pending_master_url: Option<String>,
@@ -389,20 +1127,25 @@ pub struct AppState {
     /// Cover image: ratatui-image stateful protocol (Kitty / Sixel / Halfblock)
     pub cover_state:      Option<Box<dyn StatefulProtocol>>,
 
-    /// Multi-cover cache for cards
+    /// Multi-cover cache for cards (LRU-bounded)
     pub cover_cache:      HashMap<i64, Box<dyn StatefulProtocol>>,
+    pub cover_cache_order: VecDeque<i64>,
 
-    /// Separate banner protocol cache to prevent Kitty graphics collision
+    /// Separate banner protocol cache to prevent Kitty graphics collision (LRU-bounded)
     pub banner_cache:     HashMap<i64, Box<dyn StatefulProtocol>>,
+    pub banner_cache_order: VecDeque<i64>,
 
-    /// Separate detail/search protocol cache (retains portrait orientation)
+    /// Separate detail/search protocol cache (retains portrait orientation, LRU-bounded)
     pub detail_cache:     HashMap<i64, Box<dyn StatefulProtocol>>,
+    pub detail_cache_order: VecDeque<i64>,
 
-    /// Uncropped source cover images keyed by anime ID for exact per-frame aspect fitting
+    /// Uncropped source cover images keyed by anime ID for exact per-frame aspect fitting (LRU-bounded)
     pub cover_raw_cache:  HashMap<i64, image::DynamicImage>,
+    pub cover_raw_cache_order: VecDeque<i64>,
 
-    /// Per-frame exact-aspect cover protocols keyed by `(anime_id, cols, rows)`
+    /// Per-frame exact-aspect cover protocols keyed by `(anime_id, cols, rows)` (LRU-bounded)
     pub fitted_cover_cache: HashMap<(i64, u16, u16), Box<dyn StatefulProtocol>>,
+    pub fitted_cover_cache_order: VecDeque<(i64, u16, u16)>,
 
     /// In-flight cover downloads
     pub loading_covers:   HashSet<i64>,
@@ -446,8 +1189,8 @@ pub struct AppState {
     /// Runtime dependency status
     pub has_ani_cli: bool,
     pub has_mpv: bool,
-    pub has_iina: bool,
-    pub has_vlc: bool,
+    pub has_mpvnet: bool,
+    pub has_celluloid: bool,
 
     /// Toast notification: (message, expiry unix timestamp)
     pub toast:            Option<(String, i64)>,
@@ -463,10 +1206,26 @@ pub struct AppState {
 
     /// Whether the app should quit on next tick
     pub should_quit:      bool,
+    /// Whether the app should relaunch into the newly installed binary after cleanup
+    pub should_relaunch:  bool,
 
     /// Exit confirmation popup modal state (guards against accidental `q` / `Esc` presses)
     pub exit_confirm_open:   bool,
     pub exit_confirm_cursor: usize,
+
+    /// Unified right-click (and `.` key) context menu popup state
+    pub context_menu: Option<ContextMenuState>,
+    /// Per-frame rendered item hitboxes used for right-click targeting
+    pub ui_hitboxes: Vec<(Rect, ContextTarget)>,
+    /// Requests a full terminal clear before the next draw (e.g. after closing a context menu over Kitty art)
+    pub needs_terminal_clear: bool,
+
+    /// Non-blocking episode/stream switch concurrency & debounce guards
+    pub is_switching_episode: bool,
+    pub switch_generation:    u64,
+    pub last_next_ep_at:      Option<std::time::Instant>,
+    /// Consecutive instant-EOF / sub-10s stream exit counter (circuit breaker for auto-advance loops)
+    pub consecutive_instant_eofs: u8,
 
     /// Detail screen: set of watched episode numbers for the current anime
     pub watched_episodes: HashSet<u32>,
@@ -588,8 +1347,8 @@ pub struct AppState {
     /// Download modal episode range text input (e.g. "1-12")
     pub download_range_input: String,
 
-    /// Live active background download status: (anime_id, episode, percentage, speed_str)
-    pub active_download: Option<(i64, u32, f32, String)>,
+    /// Live active background download + processing telemetry
+    pub active_download: Option<ActiveDownloadState>,
 
     /// Cached MyAnimeList ID mapping for AniSkip lookup
     pub anime_mal_ids: HashMap<i64, i64>,
@@ -602,6 +1361,12 @@ pub struct AppState {
 
     /// Real-time Anime4K GLSL shader mode (Off, Balanced 2x, Ultra 4K)
     pub anime4k_mode: crate::config::Anime4KMode,
+    /// GPU mastering & thermal efficiency profile
+    pub performance_mode: crate::config::PerformanceMode,
+    /// Hardware debanding tier (Auto 1-pass, Off, Strong 2-pass)
+    pub deband_mode: crate::config::DebandMode,
+    /// 24fps anime camera panning cadence mode
+    pub motion_mode: crate::config::MotionMode,
 
     /// Personal Anime Wrapped & viewing telemetry data
     pub analytics_data: Option<crate::db::user::UserAnalytics>,
@@ -719,10 +1484,91 @@ pub struct AppState {
     pub pip_corner_idx:              usize,
     pub live_playback:               LivePlaybackTelemetry,
     pub stream_ladder_cache:         HashMap<(i64, u32, bool), crate::api::subtitles::ResolvedStreamLadder>,
+    pub episode_prefetch:            crate::services::prefetch::EpisodePrefetchState,
+    /// Live Speech-VAD subtitle sync & active playback context
+    pub hls_proxy:                   Option<std::sync::Arc<crate::services::hls_proxy::HlsProxyServer>>,
+    pub sub_sync_in_progress:        bool,
+    pub active_stream_url_for_sync:  Option<String>,
+    pub active_stream_referer:       Option<String>,
+    pub active_sub_path:             Option<String>,
+    pub active_provider_id:          Option<String>,
+    pub active_ref_sync_source:      Option<(String, Option<String>, Option<String>)>,
+    /// Automatic mid-stream crash/drop recovery counter for the active episode
+    pub mid_stream_recovery_count:   u8,
+    pub mid_stream_recovery_target:  Option<(i64, u32)>,
     /// Settings Control Hub v2 navigation + Remote live state
     pub settings_category:           usize,
     pub settings_scroll_offset:      usize,
     pub remote_ws_clients:           usize,
+
+    // ── Solus v2.0: Sprout/Savage Mode, Enhanced Search, 2-Step Downloader & Mouse Hitboxes ──
+    pub ui_mode:                     crate::config::UiMode,
+    pub poster_size:                 crate::config::PosterSize,
+    pub home_rows:                   crate::config::HomeRows,
+    pub modal_proportion:            crate::config::ModalProportion,
+    pub thumbnail_style:             crate::config::ThumbnailStyle,
+    pub video_display_mode:          crate::config::VideoDisplayMode,
+    pub terminal_video:              TerminalVideoState,
+    /// Active content viewport for Solus screens (shrinks cleanly during Split-Screen video)
+    pub screen_area:                 Option<Rect>,
+    pub last_terminal_size:          (u16, u16),
+    pub mode_picker_open:            bool,
+    pub mode_picker_pending:         bool,
+    pub mode_picker_lite:            bool,
+    pub mode_picker_hitboxes:        [Option<Rect>; 2],
+    pub settings_hitboxes:           Vec<(Rect, SettingsHit)>,
+    pub settings_dropdown:           Option<SettingsDropdownState>,
+    pub calendar_hitboxes:           Vec<(Rect, CalendarHit)>,
+    pub detail_hitboxes:             Vec<(Rect, DetailHit)>,
+    pub synopsis_modal_open:         bool,
+    pub synopsis_scroll:             u16,
+    pub synopsis_max_scroll:         u16,
+    pub sprout_ep_grid_cols:         usize,
+    pub login_hitboxes:              Vec<(Rect, LoginHit)>,
+    pub help_category:               HelpCategory,
+    pub help_scroll:                 u16,
+    pub help_max_scroll:             u16,
+    pub help_hitboxes:               Vec<(Rect, HelpHit)>,
+    pub home_top_hitboxes:           Vec<(Rect, HomeTopHit)>,
+    pub home_hero_hitboxes:          Vec<(Rect, HomeHeroHit)>,
+    pub sprout_grid_scroll:          HashMap<String, usize>,
+    pub sprout_grid_cols:            usize,
+    pub pending_cover_requests:      Vec<CoverRequest>,
+    pub failed_covers:               HashMap<i64, std::time::Instant>,
+    pub update_modal_tab:            usize,
+    pub update_modal_slide:          usize,
+    pub update_modal_scroll:         u16,
+    pub update_modal_tab_hitboxes:   [Option<Rect>; 2],
+    pub update_modal_preview_hitboxes: [Option<Rect>; 5],
+    pub update_modal_action_hitbox:  Option<Rect>,
+    pub update_preview_raw:          HashMap<String, image::DynamicImage>,
+    pub update_preview_protos:       HashMap<(String, u16, u16), Box<dyn StatefulProtocol>>,
+    pub search_view_mode:            SearchViewMode,
+    pub search_format_filter:        SearchFormatFilter,
+    pub search_status_filter:        SearchStatusFilter,
+    pub search_season_filter:        SearchSeasonFilter,
+    pub search_sort_order:           SearchSortOrder,
+    pub search_genre_filter:         Option<&'static str>,
+    pub search_hitboxes:             Vec<(Rect, SearchHit)>,
+    pub search_scroll:               usize,
+    pub download_modal_step:         DownloadModalStep,
+    pub download_modal_tab:          usize,
+    pub download_modal_cursor:       usize,
+    pub download_quality_idx:        usize,
+    pub download_container:          DownloadContainer,
+    pub download_dub:                bool,
+    pub download_embed_subs:         bool,
+    pub download_sub_embed_mode:     SubEmbedMode,
+    pub download_batch_total:        usize,
+    pub download_batch_done:         usize,
+    pub download_queue:              std::collections::VecDeque<QueuedDownloadItem>,
+    pub offline_library:             Vec<crate::db::user::OfflineLibraryEntry>,
+    pub download_library_cursor:     usize,
+    pub download_modal_rect:         Option<Rect>,
+    pub download_hitboxes:           Vec<(Rect, DownloadHit)>,
+    pub last_click_target:           Option<(String, std::time::Instant)>,
+    /// Wayland fullscreen yield tracking (Hyprland address + previous mode)
+    pub yielded_fullscreen_client:   Option<(String, i32)>,
 }
 
 /// Real-time playback buffer telemetry and Auto-ABR downshift tracking.
@@ -751,7 +1597,9 @@ pub struct LivePlaybackTelemetry {
     pub prompted_congested_mode: bool,
     pub abr_refresh_in_flight:   bool,
     pub last_time_pos:           f64,
+    pub last_duration:           f64,
     pub pip_mode:                bool,
+    pub player_pid:              Option<u32>,
 }
 
 impl LivePlaybackTelemetry {
@@ -890,18 +1738,16 @@ impl AppState {
             playback_sub_languages: vec![crate::api::subtitles::SubtitleOption::default_english()],
             playback_audio_tracks: Vec::new(),
             playback_sub_cursor: 0,
-            playback_players: if cfg!(target_os = "macos") {
-                vec![crate::config::Player::Mpv, crate::config::Player::Iina, crate::config::Player::Vlc]
-            } else {
-                vec![crate::config::Player::Mpv, crate::config::Player::Vlc]
-            },
+            playback_players: Self::host_players(),
             playback_player_cursor: 0,
             playback_providers: crate::api::subtitles::default_providers(),
             dub_available: None,
             playback_provider_cursor: 0,
+            playback_provider_user_locked: false,
             playback_focus_column: 0,
             playback_sub_focused: false,
             is_loading_subs: false,
+            is_probing_more_sources: false,
             pending_master_url: None,
             pending_playback_query: None,
             pending_dub: false,
@@ -912,10 +1758,15 @@ impl AppState {
             in_watchlist:     false,
             cover_state:      None,
             cover_cache:      HashMap::new(),
+            cover_cache_order: VecDeque::new(),
             banner_cache:     HashMap::new(),
+            banner_cache_order: VecDeque::new(),
             detail_cache:     HashMap::new(),
+            detail_cache_order: VecDeque::new(),
             cover_raw_cache:  HashMap::new(),
+            cover_raw_cache_order: VecDeque::new(),
             fitted_cover_cache: HashMap::new(),
+            fitted_cover_cache_order: VecDeque::new(),
             loading_covers:   HashSet::new(),
             cover_anime_id:   None,
             cover_failed_anime_id: None,
@@ -931,16 +1782,24 @@ impl AppState {
             detail_history:     Vec::new(),
             has_ani_cli:      false,
             has_mpv:          false,
-            has_iina:         false,
-            has_vlc:          false,
+            has_mpvnet:       false,
+            has_celluloid:    false,
             toast:            None,
             is_loading:       true,
             preload_total:    0,
             preload_done:     0,
             preload_generation: 0,
             should_quit:      false,
+            should_relaunch:  false,
             exit_confirm_open: false,
             exit_confirm_cursor: 0,
+            context_menu: None,
+            ui_hitboxes: Vec::new(),
+            needs_terminal_clear: false,
+            is_switching_episode: false,
+            switch_generation: 0,
+            last_next_ep_at: None,
+            consecutive_instant_eofs: 0,
             watched_episodes: HashSet::new(),
             last_played:      None,
             last_played_anime_id: None,
@@ -986,6 +1845,9 @@ impl AppState {
             ambilight_theme:  None,
             ambilight_enabled: false,
             anime4k_mode:     crate::config::Anime4KMode::Off,
+            performance_mode: crate::config::PerformanceMode::Balanced,
+            deband_mode:      crate::config::DebandMode::Auto,
+            motion_mode:      crate::config::MotionMode::Off,
             analytics_data:   None,
             analytics_podium_idx: 0,
             analytics_list_scroll: 0,
@@ -1064,10 +1926,157 @@ impl AppState {
             pip_corner_idx: 0,
             live_playback: LivePlaybackTelemetry::default(),
             stream_ladder_cache: HashMap::new(),
+            episode_prefetch: crate::services::prefetch::EpisodePrefetchState::new(),
+            hls_proxy: None,
+            sub_sync_in_progress: false,
+            active_stream_url_for_sync: None,
+            active_stream_referer: None,
+            active_sub_path: None,
+            active_provider_id: None,
+            active_ref_sync_source: None,
+            mid_stream_recovery_count: 0,
+            mid_stream_recovery_target: None,
             settings_category: 0,
             settings_scroll_offset: 0,
             remote_ws_clients: 0,
+            ui_mode: crate::config::UiMode::Sprout,
+            poster_size: crate::config::PosterSize::Auto,
+            home_rows: crate::config::HomeRows::Auto,
+            modal_proportion: crate::config::ModalProportion::Fitted,
+            thumbnail_style: crate::config::ThumbnailStyle::FullHd,
+            video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
+            terminal_video: TerminalVideoState::default(),
+            screen_area: None,
+            last_terminal_size: (160, 48),
+            mode_picker_open: false,
+            mode_picker_pending: false,
+            mode_picker_lite: true,
+            mode_picker_hitboxes: [None, None],
+            settings_hitboxes: Vec::new(),
+            settings_dropdown: None,
+            calendar_hitboxes: Vec::new(),
+            detail_hitboxes: Vec::new(),
+            synopsis_modal_open: false,
+            synopsis_scroll: 0,
+            synopsis_max_scroll: 0,
+            sprout_ep_grid_cols: 3,
+            login_hitboxes: Vec::new(),
+            help_category: HelpCategory::All,
+            help_scroll: 0,
+            help_max_scroll: 0,
+            help_hitboxes: Vec::new(),
+            home_top_hitboxes: Vec::new(),
+            home_hero_hitboxes: Vec::new(),
+            sprout_grid_scroll: HashMap::new(),
+            sprout_grid_cols: 6,
+            pending_cover_requests: Vec::new(),
+            failed_covers: HashMap::new(),
+            update_modal_tab: 0,
+            update_modal_slide: 0,
+            update_modal_scroll: 0,
+            update_modal_tab_hitboxes: [None, None],
+            update_modal_preview_hitboxes: [None; 5],
+            update_modal_action_hitbox: None,
+            update_preview_raw: HashMap::new(),
+            update_preview_protos: HashMap::new(),
+            search_view_mode: SearchViewMode::Grid,
+            search_format_filter: SearchFormatFilter::All,
+            search_status_filter: SearchStatusFilter::All,
+            search_season_filter: SearchSeasonFilter::All,
+            search_sort_order: SearchSortOrder::Relevance,
+            search_genre_filter: None,
+            search_hitboxes: Vec::new(),
+            search_scroll: 0,
+            download_modal_step: DownloadModalStep::Configure,
+            download_modal_tab: 0,
+            download_modal_cursor: 0,
+            download_quality_idx: 1,
+            download_container: DownloadContainer::Mp4,
+            download_dub: false,
+            download_embed_subs: true,
+            download_sub_embed_mode: SubEmbedMode::SoftMux,
+            download_batch_total: 0,
+            download_batch_done: 0,
+            download_queue: std::collections::VecDeque::new(),
+            offline_library: Vec::new(),
+            download_library_cursor: 0,
+            download_modal_rect: None,
+            download_hitboxes: Vec::new(),
+            last_click_target: None,
+            yielded_fullscreen_client: None,
         }
+    }
+
+    pub fn is_sprout_mode(&self) -> bool {
+        self.ui_mode.is_lite()
+    }
+
+    /// Downloaded offline episodes across all anime whose files currently exist on disk.
+    pub fn offline_library_present(&self) -> Vec<&crate::db::user::OfflineLibraryEntry> {
+        self.offline_library
+            .iter()
+            .filter(|e| std::path::Path::new(&e.file_path).exists())
+            .collect()
+    }
+
+    /// Total bytes occupied on disk by present offline vault entries.
+    pub fn offline_library_total_bytes(&self) -> u64 {
+        self.offline_library_present()
+            .iter()
+            .map(|e| {
+                std::fs::metadata(&e.file_path)
+                    .map(|m| m.len())
+                    .unwrap_or_else(|_| e.file_size.max(0) as u64)
+            })
+            .sum()
+    }
+
+    /// Queue a cover artwork load during a render pass if not already cached, in-flight,
+    /// or inside a 60-second failure cooldown. Promotes priority if already queued.
+    pub fn queue_cover_if_needed(&mut self, anime: &Anime, priority: CoverPriority) {
+        let id = anime.id;
+        if self.cover_cache.contains_key(&id) || self.loading_covers.contains(&id) {
+            return;
+        }
+        if self
+            .failed_covers
+            .get(&id)
+            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(60))
+        {
+            return;
+        }
+        if let Some(existing) = self
+            .pending_cover_requests
+            .iter_mut()
+            .find(|r| r.anime.id == id)
+        {
+            if priority < existing.priority {
+                existing.priority = priority;
+            }
+            return;
+        }
+        self.pending_cover_requests.push(CoverRequest {
+            anime: anime.clone(),
+            priority,
+        });
+    }
+
+    pub fn mark_cover_failed(&mut self, anime_id: i64) {
+        self.failed_covers.insert(anime_id, std::time::Instant::now());
+    }
+
+    pub fn is_double_click(&mut self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let is_double = self
+            .last_click_target
+            .as_ref()
+            .is_some_and(|(prev, ts)| prev == key && ts.elapsed() <= std::time::Duration::from_millis(450));
+        if is_double {
+            self.last_click_target = None;
+        } else {
+            self.last_click_target = Some((key.to_string(), now));
+        }
+        is_double
     }
 
     pub fn bump_playback_request_generation(&mut self) -> u64 {
@@ -1133,6 +2142,73 @@ impl AppState {
         };
     }
 
+    pub const MAX_COVER_CACHE: usize = 120;
+    pub const MAX_BANNER_CACHE: usize = 48;
+    pub const MAX_DETAIL_CACHE: usize = 48;
+    pub const MAX_RAW_COVER_CACHE: usize = 96;
+    pub const MAX_FITTED_COVER_CACHE: usize = 160;
+
+    fn lru_insert<K: Eq + std::hash::Hash + Clone, V>(
+        map: &mut HashMap<K, V>,
+        order: &mut VecDeque<K>,
+        max_entries: usize,
+        key: K,
+        value: V,
+    ) {
+        if map.contains_key(&key) {
+            return;
+        }
+        while map.len() >= max_entries {
+            if let Some(evicted) = order.pop_front() {
+                map.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        map.insert(key.clone(), value);
+        order.push_back(key);
+    }
+
+    pub fn insert_cover_cache_if_absent(&mut self, anime_id: i64, proto: Box<dyn StatefulProtocol>) {
+        Self::lru_insert(
+            &mut self.cover_cache,
+            &mut self.cover_cache_order,
+            Self::MAX_COVER_CACHE,
+            anime_id,
+            proto,
+        );
+    }
+
+    pub fn insert_banner_cache_if_absent(&mut self, anime_id: i64, proto: Box<dyn StatefulProtocol>) {
+        Self::lru_insert(
+            &mut self.banner_cache,
+            &mut self.banner_cache_order,
+            Self::MAX_BANNER_CACHE,
+            anime_id,
+            proto,
+        );
+    }
+
+    pub fn insert_detail_cache_if_absent(&mut self, anime_id: i64, proto: Box<dyn StatefulProtocol>) {
+        Self::lru_insert(
+            &mut self.detail_cache,
+            &mut self.detail_cache_order,
+            Self::MAX_DETAIL_CACHE,
+            anime_id,
+            proto,
+        );
+    }
+
+    pub fn insert_raw_cover_if_absent(&mut self, anime_id: i64, img: image::DynamicImage) {
+        Self::lru_insert(
+            &mut self.cover_raw_cache,
+            &mut self.cover_raw_cache_order,
+            Self::MAX_RAW_COVER_CACHE,
+            anime_id,
+            img,
+        );
+    }
+
     /// Return a cached `StatefulProtocol` scaled cleanly to `cols x rows` from `cover_raw_cache`
     /// (falling back to `detail_cache` and optionally `cover_cache` when raw art isn't ready yet),
     /// preserving Kitty graphic IDs across renders and filling 100% of the target rect.
@@ -1167,7 +2243,13 @@ impl AppState {
                         };
                         let proto =
                             crate::ui::components::cover::build_stateful_protocol(picker, fitted);
-                        self.fitted_cover_cache.insert(key, proto);
+                        Self::lru_insert(
+                            &mut self.fitted_cover_cache,
+                            &mut self.fitted_cover_cache_order,
+                            Self::MAX_FITTED_COVER_CACHE,
+                            key,
+                            proto,
+                        );
                     }
                 }
                 if let Some(proto) = self.fitted_cover_cache.get_mut(&key) {
@@ -1182,6 +2264,19 @@ impl AppState {
             return self.cover_cache.get_mut(&anime_id);
         }
         None
+    }
+
+    /// Clear encoded Kitty/terminal `StatefulProtocol` widgets while preserving decoded raw images
+    /// in RAM (`cover_raw_cache`, `episode_raw_thumbnails`, `current_card_img`) so returning from
+    /// playback or closing modal overlays re-transmits every cover & episode thumbnail cleanly.
+    pub fn invalidate_detail_image_protocols(&mut self) {
+        self.fitted_cover_cache.clear();
+        self.fitted_cover_cache_order.clear();
+        self.detail_cache.clear();
+        self.detail_cache_order.clear();
+        self.episode_thumbnails.clear();
+        self.episode_fallback_thumbnails.clear();
+        self.thumbnail_geometry_key = None;
     }
 
     /// Show a toast notification (auto-dismissed after 4 seconds).
@@ -1213,6 +2308,9 @@ impl AppState {
             let _ = stop_tx.send(());
         }
         self.now_playing = None;
+        if self.terminal_video.active {
+            self.terminal_video.reset();
+        }
     }
 
     /// Navigate back: Playback → Detail → Home
@@ -1267,6 +2365,43 @@ impl AppState {
         self.exit_confirm_cursor = 0;
     }
 
+    /// Open the unified context menu anchored at `(anchor_x, anchor_y)`.
+    pub fn open_context_menu(&mut self, target: ContextTarget, anchor_x: u16, anchor_y: u16) {
+        self.context_menu = Some(ContextMenuState {
+            target,
+            anchor_x,
+            anchor_y,
+            cursor: 0,
+            rect: Rect::default(),
+            hitboxes: Vec::new(),
+        });
+    }
+
+    /// Dismiss the active context menu and request a clean redraw for underlying cover art.
+    pub fn close_context_menu(&mut self) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            self.needs_terminal_clear = true;
+        }
+    }
+
+    /// Find the topmost registered context menu target containing terminal cell `(x, y)`.
+    pub fn hit_test_context_target(&self, x: u16, y: u16) -> Option<ContextTarget> {
+        self.ui_hitboxes.iter().rev().find_map(|(r, target)| {
+            if r.width > 0
+                && r.height > 0
+                && x >= r.x
+                && x < r.x + r.width
+                && y >= r.y
+                && y < r.y + r.height
+            {
+                Some(target.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Open the detail screen for a given anime.
     pub fn open_detail(&mut self, anime: Anime) {
         let total = anime.episodes.unwrap_or(0) as u32;
@@ -1308,6 +2443,8 @@ impl AppState {
         self.detail_focus = DetailFocus::Episodes;
         self.detail_related_cursor = 0;
         self.detail_related_offset = 0;
+        self.synopsis_modal_open = false;
+        self.synopsis_scroll = 0;
         self.detail_origin_title = None;
         self.selected_anime   = Some(anime);
         self.screen           = Screen::Detail;
@@ -1402,7 +2539,12 @@ impl AppState {
         } else {
             quality.to_string()
         };
-        self.batch_queue_sub_lang = if sub_lang.trim().is_empty() {
+        let sub_lower = sub_lang.trim().to_ascii_lowercase();
+        self.batch_queue_sub_lang = if default_dub
+            || matches!(sub_lower.as_str(), "none" | "off" | "no" | "no subtitles")
+        {
+            "No Subtitles".to_string()
+        } else if sub_lang.trim().is_empty() {
             "English".to_string()
         } else {
             sub_lang.to_string()
@@ -1414,6 +2556,8 @@ impl AppState {
         if self.screen != Screen::UpdateModal {
             self.overlay_base = self.current_base_screen();
         }
+        self.update_modal_tab = 0;
+        self.update_modal_scroll = 0;
         self.available_update = Some(info.clone());
         self.update_modal_phase = Some(UpdateModalPhase::Available { info });
         self.screen = Screen::UpdateModal;
@@ -1424,6 +2568,8 @@ impl AppState {
         if self.screen != Screen::UpdateModal {
             self.overlay_base = self.current_base_screen();
         }
+        self.update_modal_tab = 0;
+        self.update_modal_scroll = 0;
         self.update_modal_phase = Some(UpdateModalPhase::PostUpdateWelcome {
             version_label,
             simple_notes,
@@ -1596,11 +2742,39 @@ impl AppState {
     }
 
     /// Open the playback query picker for the current anime.
+    #[allow(dead_code)]
     pub fn open_playback_query_picker(&mut self, anime: &Anime) {
         self.playback_queries = anime.playback_queries();
         self.playback_query_cursor = 0;
         self.pending_playback_query = None;
         self.screen = Screen::PlaybackQuery;
+    }
+
+    /// Returns ALL unified `libmpv` players so users can choose freely across the full roster.
+    pub fn host_players() -> Vec<crate::config::Player> {
+        #[cfg(windows)]
+        {
+            vec![
+                crate::config::Player::AutoBest,
+                crate::config::Player::Mpv,
+                crate::config::Player::MpvNet,
+            ]
+        }
+        #[cfg(target_os = "linux")]
+        {
+            vec![
+                crate::config::Player::AutoBest,
+                crate::config::Player::Mpv,
+                crate::config::Player::Celluloid,
+            ]
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            vec![
+                crate::config::Player::AutoBest,
+                crate::config::Player::Mpv,
+            ]
+        }
     }
 
     /// Open the playback options overlay after a query has been chosen.
@@ -1612,18 +2786,16 @@ impl AppState {
         self.playback_quality_cursor = quality_idx;
         self.pending_dub = dub;
         self.playback_sub_cursor = 0;
-        self.playback_players = if cfg!(target_os = "macos") {
-            vec![crate::config::Player::Mpv, crate::config::Player::Iina, crate::config::Player::Vlc]
-        } else {
-            vec![crate::config::Player::Mpv, crate::config::Player::Vlc]
-        };
+        self.playback_players = Self::host_players();
         self.playback_player_cursor = self.playback_players.iter().position(|p| *p == player).unwrap_or(0);
-        self.playback_providers = crate::api::subtitles::default_providers();
+        self.playback_providers.clear();
         self.dub_available = None;
         self.playback_provider_cursor = 0;
+        self.playback_provider_user_locked = false;
         self.playback_focus_column = 0;
         self.playback_sub_focused = false;
         self.is_loading_subs = true;
+        self.is_probing_more_sources = false;
         self.pending_master_url = None;
         self.playback_audio_tracks.clear();
         self.playback_sub_languages = vec![
@@ -1679,7 +2851,11 @@ impl AppState {
                 }
             }
 
-            if !prov.subtitles.is_empty() {
+            if prov.embedded_sub.has_baked_english() {
+                self.playback_sub_languages =
+                    vec![crate::api::subtitles::SubtitleOption::none_option()];
+                self.playback_sub_cursor = 0;
+            } else if !prov.subtitles.is_empty() {
                 self.playback_sub_languages = prov.subtitles.clone();
                 crate::api::subtitles::SubtitleOption::ensure_none_option_first(
                     &mut self.playback_sub_languages,
@@ -1688,7 +2864,11 @@ impl AppState {
                     self.playback_sub_cursor = self
                         .playback_sub_languages
                         .iter()
-                        .position(|s| s.code == *code)
+                        .position(|s| {
+                            s.code.eq_ignore_ascii_case(code)
+                                || (code.to_ascii_lowercase().starts_with("ar")
+                                    && s.code.to_ascii_lowercase().starts_with("ar"))
+                        })
                         .unwrap_or(0);
                 } else if self.playback_sub_cursor >= self.playback_sub_languages.len() {
                     self.playback_sub_cursor = 0;
@@ -1752,6 +2932,11 @@ impl AppState {
             }
             if log.contains("No results found") {
                 return Some("Anime title could not be found on streaming sources.");
+            }
+            if log.contains("Failed initializing any suitable GPU context")
+                || log.contains("Error opening/initializing the selected video_out")
+            {
+                return Some("Video output failed to initialize (GPU/Vulkan) — switching to OpenGL or check graphics drivers.");
             }
             if log.contains("Player exited with error:") || log.contains("Player wait error:") {
                 return Some("Player failed to launch or stream expired — try another provider (HD-1 / Pahe / Gogo).");
@@ -1820,16 +3005,16 @@ impl AppState {
     }
 
     /// Update the cached dependency status.
-    pub fn set_dependencies(&mut self, ani_cli: bool, mpv: bool, iina: bool, vlc: bool) {
+    pub fn set_dependencies(&mut self, ani_cli: bool, mpv: bool, mpvnet: bool, celluloid: bool) {
         self.has_ani_cli = ani_cli;
         self.has_mpv = mpv;
-        self.has_iina = iina;
-        self.has_vlc = vlc;
+        self.has_mpvnet = mpvnet;
+        self.has_celluloid = celluloid;
     }
 
-    /// True when playback can run with the currently installed tools.
+    /// True when at least one `libmpv`-compatible engine is installed.
     pub fn has_any_player(&self) -> bool {
-        self.has_mpv || self.has_iina || self.has_vlc
+        self.has_mpv || self.has_mpvnet || self.has_celluloid
     }
 
     /// Save the current detail screen so a related drill-down can return to it.
@@ -1902,6 +3087,7 @@ mod tests {
             score:         Some(80),
             format:        None,
             genres:        "[]".into(),
+            synonyms:      "[]".into(),
             cover_url:     None,
             cover_blob:    None,
             has_dub:       0,
@@ -2047,17 +3233,17 @@ mod tests {
     fn test_sync_active_provider_updates_qualities_and_subtitles() {
         let mut state = AppState::new();
         state.playback_providers = crate::api::subtitles::default_providers();
-        assert_eq!(state.playback_providers.len(), 4);
+        assert_eq!(state.playback_providers.len(), 3);
 
         // Initially on Provider 0 (ZokoAnime)
         state.playback_provider_cursor = 0;
         state.sync_active_provider();
         assert_eq!(state.playback_qualities[0].label, "1080p");
 
-        // Move to Provider 2 (AnimePahe: uses BD tags like "1080p BD")
+        // Move to Provider 2 (AnimeGG Direct)
         state.playback_provider_cursor = 2;
         state.sync_active_provider();
-        assert_eq!(state.playback_qualities[0].label, "1080p BD");
+        assert_eq!(state.playback_qualities[0].label, "1080p");
         // Quality cursor should have preserved match on 1080p
         assert_eq!(state.playback_quality_cursor, 0);
 
@@ -2106,15 +3292,18 @@ mod tests {
     #[test]
     fn test_playback_player_selection() {
         let mut state = AppState::new();
+        assert_eq!(state.selected_player(), crate::config::Player::AutoBest);
+        state.playback_player_cursor = 1;
         assert_eq!(state.selected_player(), crate::config::Player::Mpv);
-        if cfg!(target_os = "macos") {
-            state.playback_player_cursor = 1;
-            assert_eq!(state.selected_player(), crate::config::Player::Iina);
+        #[cfg(windows)]
+        {
             state.playback_player_cursor = 2;
-            assert_eq!(state.selected_player(), crate::config::Player::Vlc);
-        } else {
-            state.playback_player_cursor = 1;
-            assert_eq!(state.selected_player(), crate::config::Player::Vlc);
+            assert_eq!(state.selected_player(), crate::config::Player::MpvNet);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            state.playback_player_cursor = 2;
+            assert_eq!(state.selected_player(), crate::config::Player::Celluloid);
         }
     }
 
@@ -2268,6 +3457,8 @@ mod tests {
             server_label: "Zoko".into(),
             supports_sub: true,
             supports_dub: true,
+            is_verified: true,
+            verified_res: Some("1080p".into()),
             master_url: None,
             qualities: vec![],
             subtitles: vec![crate::api::subtitles::SubtitleOption {
@@ -2275,7 +3466,12 @@ mod tests {
                 code: "eng".into(),
                 url: "https://example.com/en.vtt".into(),
                 stream_label: "Zoko".into(),
+                source: crate::api::subtitles::SubtitleSource::StreamNative,
+                mirror_urls: Vec::new(),
             }],
+            referer: None,
+            needs_hls_proxy: false,
+            embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
         }];
         state.playback_provider_cursor = 0;
         state.sync_active_provider();
@@ -2294,8 +3490,167 @@ mod tests {
             13,
             image::DynamicImage::ImageRgb8(image::RgbImage::new(16, 9)),
         );
+        state.thumbnail_geometry_key = Some((32, 9, 12, 24));
+        state.invalidate_detail_image_protocols();
+        assert_eq!(state.episode_raw_thumbnails.len(), 1);
+        assert!(state.thumbnail_geometry_key.is_none());
+
         state.open_detail(other);
         assert!(state.episode_metadata_generation > gen1);
         assert!(state.episode_raw_thumbnails.is_empty());
+    }
+
+    #[test]
+    fn test_modal_rect_for_proportions_are_bounded_and_distinct() {
+        let large = Rect::new(0, 0, 220, 64);
+        let fitted = modal_rect_for(large, &Screen::Settings, crate::config::ModalProportion::Fitted, false);
+        let balanced = modal_rect_for(large, &Screen::Settings, crate::config::ModalProportion::Balanced, false);
+        let classic = modal_rect_for(large, &Screen::Settings, crate::config::ModalProportion::Classic, false);
+        assert!(fitted.width <= balanced.width);
+        assert!(balanced.width <= classic.width);
+        assert!(fitted.height <= balanced.height);
+
+        // Compact terminal gracefully clamps inside frame bounds
+        let compact = Rect::new(0, 0, 80, 24);
+        let r = modal_rect_for(compact, &Screen::Settings, crate::config::ModalProportion::Fitted, true);
+        assert!(r.width <= compact.width && r.height <= compact.height);
+        let dl = download_modal_rect_for(compact, crate::config::ModalProportion::Fitted);
+        assert!(dl.width <= compact.width && dl.height <= compact.height);
+    }
+}
+
+/// Percentage-based centered rect helper.
+pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let w = ((r.width as u32 * percent_x.min(100) as u32) / 100)
+        .max(1)
+        .min(r.width as u32) as u16;
+    let h = ((r.height as u32 * percent_y.min(100) as u32) / 100)
+        .max(1)
+        .min(r.height as u32) as u16;
+    let x = r.x + r.width.saturating_sub(w) / 2;
+    let y = r.y + r.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+/// Content-fitted centered rect clamped between `[min_w, max_w]` and `[min_h, max_h]`
+/// while preserving outer padding `(pad_x, pad_y)` on large terminals and degrading cleanly on small ones.
+pub fn clamped_centered_rect(
+    frame_area: Rect,
+    pad_x: u16,
+    pad_y: u16,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> Rect {
+    let avail_w = frame_area.width.saturating_sub(pad_x.saturating_mul(2)).max(1);
+    let avail_h = frame_area.height.saturating_sub(pad_y.saturating_mul(2)).max(1);
+    let w = avail_w.min(max_w).max(min_w.min(avail_w));
+    let h = avail_h.min(max_h).max(min_h.min(avail_h));
+    let x = frame_area.x + frame_area.width.saturating_sub(w) / 2;
+    let y = frame_area.y + frame_area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+/// Content-fitted bounding box for the 2-Tab Download Manager & Offline Library modal.
+pub fn download_modal_rect_for(
+    frame_area: Rect,
+    proportion: crate::config::ModalProportion,
+) -> Rect {
+    use crate::config::ModalProportion;
+    match proportion {
+        ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 74, 92, 20, 26),
+        ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 74, 106, 20, 30),
+        ModalProportion::Classic => centered_rect(76, 74, frame_area),
+    }
+}
+
+/// Unified modal bounding box honoring `ModalProportion` & Sprout/Savage mode.
+/// Ensures consistent sizing across displays and exact click-outside-to-close hit-testing.
+pub fn modal_rect_for(
+    frame_area: Rect,
+    screen: &Screen,
+    proportion: crate::config::ModalProportion,
+    is_sprout: bool,
+) -> Rect {
+    use crate::config::ModalProportion;
+    match screen {
+        Screen::Settings => match proportion {
+            ModalProportion::Fitted => {
+                if is_sprout {
+                    clamped_centered_rect(frame_area, 4, 2, 88, 114, 20, 28)
+                } else {
+                    clamped_centered_rect(frame_area, 4, 2, 92, 124, 22, 32)
+                }
+            }
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 92, 140, 22, 38),
+            ModalProportion::Classic => {
+                if frame_area.width < 110 || frame_area.height < 30 {
+                    centered_rect(94, 92, frame_area)
+                } else {
+                    centered_rect(84, 78, frame_area)
+                }
+            }
+        },
+        Screen::PlaybackOptions => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 76, 110, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 76, 126, 22, 34),
+            ModalProportion::Classic => centered_rect(82, 80, frame_area),
+        },
+        Screen::CastModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 86, 18, 24),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 98, 18, 28),
+            ModalProportion::Classic => centered_rect(68, 66, frame_area),
+        },
+        Screen::RemoteModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 64, 84, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 64, 96, 22, 34),
+            ModalProportion::Classic => centered_rect(68, 78, frame_area),
+        },
+        Screen::QueueModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 84, 120, 22, 32),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 84, 136, 22, 36),
+            ModalProportion::Classic => centered_rect(86, 82, frame_area),
+        },
+        Screen::UpdateModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 86, 126, 22, 34),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 86, 142, 22, 38),
+            ModalProportion::Classic => centered_rect(80, 76, frame_area),
+        },
+        Screen::Calendar => match proportion {
+            ModalProportion::Fitted => {
+                let (px, py) = if frame_area.width < 115 || frame_area.height < 34 {
+                    (1, 1)
+                } else {
+                    (4, 2)
+                };
+                clamped_centered_rect(frame_area, px, py, 88, 138, 22, 36)
+            }
+            ModalProportion::Balanced => {
+                let (px, py) = if frame_area.width < 115 || frame_area.height < 34 {
+                    (1, 1)
+                } else {
+                    (4, 2)
+                };
+                clamped_centered_rect(frame_area, px, py, 88, 152, 22, 40)
+            }
+            ModalProportion::Classic => centered_rect(94, 90, frame_area),
+        },
+        Screen::AniListLogin => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 76, 114, 22, 30),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 76, 128, 22, 34),
+            ModalProportion::Classic => centered_rect(84, 78, frame_area),
+        },
+        Screen::ProfileModal => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 70, 96, 20, 28),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 70, 110, 20, 32),
+            ModalProportion::Classic => centered_rect(76, 74, frame_area),
+        },
+        Screen::Setup => match proportion {
+            ModalProportion::Fitted => clamped_centered_rect(frame_area, 4, 2, 82, 118, 22, 32),
+            ModalProportion::Balanced => clamped_centered_rect(frame_area, 4, 2, 82, 132, 22, 36),
+            ModalProportion::Classic => centered_rect(84, 80, frame_area),
+        },
+        _ => centered_rect(84, 80, frame_area),
     }
 }

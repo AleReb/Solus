@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 
 const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/abdullah-binmadhi/Solus/releases/latest";
+const GITHUB_MANIFEST_URL: &str =
+    "https://github.com/abdullah-binmadhi/Solus/releases/latest/download/latest.json";
 const USER_AGENT: &str = concat!("solus/", env!("CARGO_PKG_VERSION"));
 
 /// Asset entry in GitHub release response.
@@ -57,13 +59,52 @@ pub struct LastSeenBuild {
     pub pending_whats_new: Vec<String>,
     #[serde(default)]
     pub updated_to_label: Option<String>,
+    #[serde(default)]
+    pub pending_welcome: bool,
+    #[serde(default)]
+    pub last_seen_notes_hash: String,
+}
+
+/// Deterministic FNV-1a hash of the curated built-in release notes so upgrading to a new release
+/// with refreshed notes reliably triggers the one-time Post-Update welcome modal.
+pub fn current_release_notes_hash() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for line in BUILTIN_CURRENT_RELEASE_NOTES {
+        for &b in line.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= b'\n' as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
 }
 
 const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[NEW] Direct MyAnimeList Sign-In (Zero Setup Required): Connect your MyAnimeList account directly inside Solus using just your username and password for full two-way syncing, or pull any public list by username alone. How to use: Press 'L' from the Home screen, press 'Tab' to focus MyAnimeList, then press 'p' for Password Login or 'u' for Username Sync.",
-    "[FIXED] Full AniList & MyAnimeList Library Sync: My Watchlist now pulls every anime from your connected AniList and MyAnimeList accounts across all 5 categories (Watching, Plan to Watch, Completed, On-Hold, and Dropped) so zero shows are left behind. How to use: Press 'R' on the Home screen (or 'r' inside 'L') to refresh your lists.",
-    "[NEW] Status Labels on Watchlist Cards: Every anime in My Watchlist now shows its status tag ( Watch, 󰃰 Plan, 󰄬 Done, 󰏤 Hold, 󰅖 Drop) right next to its rating and show type. How to use: Press '2' on the Home screen to jump directly to My Watchlist.",
-    "[NEW] Status & List Picker Popup: Label or move any anime between Watching, Plan to Watch, Completed, On-Hold, Dropped, or Remove across AniList, MyAnimeList, Both, or Local in one step. How to use: Highlight any anime and press '+' -> use 'Tab' or '←/→' to choose where to save, then press '1'–'6' (or '↑/↓' + 'Enter') to apply.",
+    "[SECTION] What's Fixed in v2.1.1 — Turbo Streaming & Instant Y2K Art",
+    "[FIXED] Much Faster Buffering & Smooth Playback (Turbo Stream Pre-Loading): Solus now downloads up to 6 upcoming video segments at the same time in the background and automatically picks the fastest streaming server based on real video speed—eliminating mid-episode pauses and slow loading. How to use: Works automatically on every stream!",
+    "[FIXED] Instant Y2K Anime Loading Cards Are Back: All 11 Y2K anime loading cards now appear the instant your player opens (and rotate smoothly if a stream ever pauses to buffer) with live download speed and cache progress—without adding any extra startup wait.",
+    "[SECTION] Watch Right Inside Your Terminal",
+    "[NEW] Built-In Terminal Video & Split-Screen: Watch anime right inside your terminal without leaving Solus! Keep your Watchlist and Trending shelves open on one side while your episode plays smoothly on the other, drag the center divider (or press '[' / ']') to make the video as large as you like, or right-click the video for quick size presets and layouts. How to use: Open Settings ('s') -> Video Display Mode, or right-click the video box anytime.",
+    "[NEW] Five Ways to Watch: Pick whatever fits your screen and mood—a classic separate player window, an in-terminal video box, a seamless GPU split overlay that locks cleanly onto your split pane, a retro pixel box, or a half-block box that works in almost any terminal. How to use: Choose your favorite under Settings ('s') -> Video Display Mode.",
+    "[SECTION] Upgraded Download Manager & Offline Library",
+    "[NEW] All-In-One Offline Library: Browse every episode you have saved across all your anime in one clean place, see how much space each episode uses, hit Enter to watch offline instantly, or press 'x' to remove files you are done with. How to use: Press 'Shift+D' from anywhere (even on Home) and press 'Tab' to switch to Offline Library.",
+    "[NEW] Live Download Queue & Speed Controls: See every upcoming episode waiting in your download queue, clear the queue with 'c', or cancel an active download cleanly with 'x'. You can also set a download speed limit so background downloads never slow down your Wi-Fi. How to use: Open Settings ('s') -> Download Speed Limit or Download Parallel Streams.",
+    "[SECTION] Cleaner Popups, Retro Covers & Faster Start",
+    "[NEW] Better Popup & Window Sizing: Popups like Settings, Calendar, and Downloads now fit your screen neatly without wasted space on large or Retina screens—and clicking outside any popup closes it cleanly. How to use: Open Settings ('s') -> Popup & Studio Size to pick Fitted, Balanced, or Classic.",
+    "[NEW] Cover & Thumbnail Art Styles: Give your anime posters a fresh vibe with Full HD, Retro Crisp, Retro Lo-Fi, or Classic Halfblock styles. How to use: Open Settings ('s') -> Cover & Thumbnail Style.",
+    "[IMPROVED] Much Faster Episode Source Loading: Sources now appear the moment the fastest working mirror responds instead of waiting a full minute for slower servers or subtitles to finish checking, while extra mirrors and subtitles quietly fill in behind the scenes. How to use: Works automatically every time you open an episode!",
+    "[SECTION] Key Fixes & Smoother Playback",
+    "[FIXED] Accurate Video Colors on Apple Silicon Linux: Fixed an issue where hardware-accelerated playback could show pink and green shifted colors on Apple Silicon Linux laptops—video now plays smoothly with true, vibrant colors right out of the box.",
+    "[FIXED] Natural Split-Screen Video Proportions & Resizing: Fixed stretched sides and extra black bars inside the Terminal Split video box, reflowed Solus cleanly into the other half of the screen, and unlocked dragging the divider or pressing '[' / ']' to widen the video pane.",
+    "[FIXED] Seamless GPU Split Overlay: The GPU Split Overlay now locks cleanly over your split pane, follows divider drags in real time without stealing keyboard focus, and automatically steps out of the way whenever you open a popup or menu.",
+    "[FIXED] Reliable Player Info Display ('i' Key): Fixed an issue where pressing 'i' inside the video player only worked once—you can now toggle the player info bar on and off as many times as you like with 'i' (or pin it with 'Shift+I'), with tailored Sprout and Savage layouts and live battery/heat readings.",
+];
+
+pub const COMMUNITY_SHOUTOUTS: &[(&str, &str)] = &[
+    ("Yawnos", "Suggested the Batch Queue 'No Subtitles' option, smart DUB subtitle defaults, and bulk Watch Queue subtitle toggle."),
+    ("@AleReb", "Contributed early improvements to Solus."),
+    ("Solus Community", "Thank you to everyone starring, testing on macOS/Linux/Windows/Raspberry Pi, and sharing feedback to bring Solus to v2.1.1!"),
 ];
 
 /// Return plain-English release highlights for the currently running Solus build.
@@ -260,6 +301,24 @@ fn translate_note_lines(raw_line: &str) -> Vec<String> {
             badge
         ));
     }
+    if s_lower.contains("libmpv") || s_lower.contains("mastering") || s_lower.contains("4:4:4") || s_lower.contains("anime4k") {
+        matched.push(format!(
+            "{} 4-Stage Video Mastering & Unified Player Engines: Solus now powers mpv, mpv.net, and Celluloid with unified 4:4:4 chroma upscaling, Anime4K era restoration, debanding, and smooth motion interpolation. How to use: Open Settings ('s') or press 'a' (Shaders), 'd' (Deband), 'm' (Motion), and 'g' (Performance) during playback.",
+            badge
+        ));
+    }
+    if s_lower.contains("provider") || s_lower.contains("megaplay") || s_lower.contains("animeheaven") || s_lower.contains("hardsub") {
+        matched.push(format!(
+            "{} Multi-Provider Stream Discovery & Clean/Hardsub Indicators: Automatically probes verified providers (ZokoAnime, MegaPlay Direct/Hardsub, Vidmoly, AnimeHeaven, AnimeGG, and HiAnime) with Clean [CLN] vs Hardsub [EN] tags and demuxed audio tracks. How to use: Press 'Enter' on an episode to pick a server and subtitle track cleanly (hardsubbed videos use their embedded subtitles only).",
+            badge
+        ));
+    }
+    if s_lower.contains("subsync") || s_lower.contains("alass") || s_lower.contains("earshot") || s_lower.contains("vad") {
+        matched.push(format!(
+            "{} Voice-Synced Subtitles (Audio Alignment + VAD): Automatically aligns external subtitles to dialogue using reference timing and voice-activity matching, and remembers clean provider offsets per anime. How to use: Press 'y' in the player to snap subtitles to speech immediately, or open the HUD ('i' / 'S') for manual delay steps.",
+            badge
+        ));
+    }
     if s_lower.contains("bento") || s_lower.contains("info hud") || s_lower.contains("video info") {
         matched.push(format!(
             "{} Live Video & Audio Info Card: View video quality, frame rate, audio track, and stream health on screen. How to use: Press 'i' in the player for a 6-second peek, 'Shift+I' to pin it live, or click [i HUD] in the Episode Launch Menu or Settings ('s').",
@@ -431,6 +490,30 @@ pub fn record_pending_post_update_welcome(info: &UpdateInfo) {
     }
 }
 
+/// Persist an unconditional pending Post-Update welcome flag right after binary swap completes,
+/// guaranteeing the next launch displays "What's New" even on silent/auto-install or immediate exit.
+pub fn record_pending_post_update_flag(target_version: &str) {
+    if let Some(path) = last_seen_build_path() {
+        let _ = record_pending_post_update_flag_at(&path, target_version);
+    }
+}
+
+pub fn record_pending_post_update_flag_at(path: &Path, target_version: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut state: LastSeenBuild = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    state.pending_welcome = true;
+    if !target_version.trim().is_empty() {
+        state.updated_to_label = Some(target_version.trim().to_string());
+    }
+    let json = serde_json::to_string_pretty(&state)?;
+    std::fs::write(path, json)
+}
+
 pub fn record_pending_post_update_welcome_at(path: &Path, info: &UpdateInfo) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -445,6 +528,8 @@ pub fn record_pending_post_update_welcome_at(path: &Path, info: &UpdateInfo) -> 
         last_seen_version: info.latest_version.clone(),
         pending_whats_new: notes,
         updated_to_label: Some(info.latest_version.clone()),
+        pending_welcome: true,
+        last_seen_notes_hash: current_release_notes_hash(),
     };
     let json = serde_json::to_string_pretty(&state)?;
     std::fs::write(path, json)
@@ -465,63 +550,75 @@ pub fn check_or_take_post_update_welcome_at(
     running_version: &str,
     running_sha: &str,
 ) -> Option<(String, Vec<String>)> {
+    let clean_running_ver = running_version.trim_start_matches(['v', 'V']);
     let running_label = if running_sha != "unknown" && !running_sha.is_empty() {
-        format!("v{} ({})", running_version.trim_start_matches(['v', 'V']), short_sha(running_sha))
+        format!("v{} ({})", clean_running_ver, short_sha(running_sha))
     } else {
-        format!("v{}", running_version.trim_start_matches(['v', 'V']))
+        format!("v{}", clean_running_ver)
     };
+    let notes_hash = current_release_notes_hash();
 
     let Ok(raw) = std::fs::read_to_string(path) else {
-        // First time creating last_seen_build.json: record current build without spamming first-run users.
+        // If `config.toml` already exists beside `last_seen_build.json`, this is an existing user
+        // upgrading from an older Solus install -> show the v2.0.0 welcome popup once!
+        let existing_user = path
+            .parent()
+            .is_some_and(|dir| dir.join("config.toml").is_file());
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let initial = LastSeenBuild {
             last_seen_sha: running_sha.to_string(),
-            last_seen_version: running_version.to_string(),
+            last_seen_version: clean_running_ver.to_string(),
             pending_whats_new: Vec::new(),
             updated_to_label: None,
+            pending_welcome: false,
+            last_seen_notes_hash: notes_hash,
         };
         if let Ok(json) = serde_json::to_string_pretty(&initial) {
             let _ = std::fs::write(path, json);
         }
-        return None;
+        return if existing_user {
+            Some((running_label, default_current_release_notes()))
+        } else {
+            None
+        };
     };
 
     let Ok(mut state) = serde_json::from_str::<LastSeenBuild>(&raw) else {
         return None;
     };
 
-    if !state.pending_whats_new.is_empty() {
-        let notes = std::mem::take(&mut state.pending_whats_new);
-        let label = state
-            .updated_to_label
-            .take()
-            .unwrap_or_else(|| running_label.clone());
-        state.last_seen_sha = running_sha.to_string();
-        state.last_seen_version = running_version.to_string();
-        if let Ok(json) = serde_json::to_string_pretty(&state) {
-            let _ = std::fs::write(path, json);
-        }
-        return Some((label, notes));
-    }
-
     let version_changed = !state.last_seen_version.is_empty()
-        && state.last_seen_version.trim_start_matches(['v', 'V'])
-            != running_version.trim_start_matches(['v', 'V']);
+        && state.last_seen_version.trim_start_matches(['v', 'V']) != clean_running_ver;
     let sha_changed = !state.last_seen_sha.is_empty()
         && state.last_seen_sha != "unknown"
         && running_sha != "unknown"
         && !state.last_seen_sha.eq_ignore_ascii_case(running_sha);
+    let notes_changed = state.last_seen_notes_hash != notes_hash;
 
-    if version_changed || sha_changed {
+    if state.pending_welcome || !state.pending_whats_new.is_empty() || version_changed || sha_changed || notes_changed {
+        let pending_notes = std::mem::take(&mut state.pending_whats_new);
+        let label = state
+            .updated_to_label
+            .take()
+            .unwrap_or_else(|| running_label.clone());
+        // Always prefer the newly launched binary's own curated release notes when upgrading versions
+        // or when release notes were updated; only use stored `pending_whats_new` for rolling same-ver commits
+        // that didn't change the built-in release notes.
+        let notes = if version_changed || notes_changed || pending_notes.is_empty() {
+            default_current_release_notes()
+        } else {
+            pending_notes
+        };
+        state.pending_welcome = false;
         state.last_seen_sha = running_sha.to_string();
-        state.last_seen_version = running_version.to_string();
-        state.updated_to_label = None;
+        state.last_seen_version = clean_running_ver.to_string();
+        state.last_seen_notes_hash = notes_hash;
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             let _ = std::fs::write(path, json);
         }
-        return Some((running_label, default_current_release_notes()));
+        return Some((label, notes));
     }
 
     None
@@ -555,15 +652,61 @@ pub fn target_asset_name() -> &'static str {
     { "solus-macos-x86_64" }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     { "solus-linux-x86_64" }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { "solus-linux-aarch64" }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     { "solus-windows-x86_64.exe" }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "windows", target_arch = "x86_64"),
     )))]
     { "solus" }
+}
+
+/// Validates that a downloaded Solus binary header matches the host OS and CPU architecture.
+pub fn has_valid_solus_binary_header(hdr: &[u8]) -> bool {
+    if hdr.len() < 4 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if hdr[0..4] != [0x7F, b'E', b'L', b'F'] {
+            return false;
+        }
+        if hdr.len() >= 20 {
+            let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+            #[cfg(target_arch = "aarch64")]
+            if e_machine != 183 {
+                return false;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if e_machine != 62 {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            [hdr[0], hdr[1], hdr[2], hdr[3]],
+            [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        hdr[0..2] == [b'M', b'Z']
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        true
+    }
 }
 
 /// Resolve the canonical path of the running binary (following symlinks such as `/opt/homebrew/bin/solus -> ~/.cargo/bin/solus`).
@@ -689,8 +832,7 @@ pub fn evaluate_release_update(
     let asset = release
         .assets
         .iter()
-        .find(|a| a.name == target_name)
-        .or_else(|| release.assets.iter().find(|a| a.name.contains("solus")))?;
+        .find(|a| a.name == target_name)?;
 
     let cleaned_notes = clean_release_notes(release.body);
     let simple_notes = simplify_release_notes(cleaned_notes.as_deref().unwrap_or(""));
@@ -707,17 +849,36 @@ pub fn evaluate_release_update(
 }
 
 /// Check GitHub for the latest release in a non-blocking asynchronous call.
+///
+/// Prefers the rate-limit-free CDN `latest.json` manifest asset first, falling back
+/// to the GitHub Releases REST API if the manifest is unavailable.
 pub async fn check_for_updates(client: &reqwest::Client, current_version: &str) -> Result<Option<UpdateInfo>> {
-    let resp = client
-        .get(GITHUB_RELEASES_URL)
+    let manifest_release = match client
+        .get(GITHUB_MANIFEST_URL)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
         .timeout(Duration::from_secs(6))
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.json::<GitHubRelease>().await.ok(),
+        _ => None,
+    };
 
-    let release: GitHubRelease = resp.json().await?;
+    let release = match manifest_release {
+        Some(r) => r,
+        None => {
+            let resp = client
+                .get(GITHUB_RELEASES_URL)
+                .header(reqwest::header::USER_AGENT, USER_AGENT)
+                .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await?
+                .error_for_status()?;
+            resp.json().await?
+        }
+    };
+
     Ok(evaluate_release_update(
         release,
         current_version,
@@ -779,6 +940,29 @@ pub async fn download_and_install_update(
     tokio::io::AsyncWriteExt::flush(&mut file).await?;
     drop(file);
 
+    // Verify downloaded binary size and native OS/architecture header before replacing current_exe.
+    {
+        use std::io::Read;
+        let meta = std::fs::metadata(&temp_download_path)?;
+        if meta.len() < 1_000_000 {
+            let _ = std::fs::remove_file(&temp_download_path);
+            return Err(AppError::Player(format!(
+                "Downloaded binary is unexpectedly small ({} bytes); aborting update.",
+                meta.len()
+            )));
+        }
+        let mut f = std::fs::File::open(&temp_download_path)?;
+        let mut hdr = [0u8; 20];
+        let n = f.read(&mut hdr)?;
+        if !has_valid_solus_binary_header(&hdr[..n]) {
+            let _ = std::fs::remove_file(&temp_download_path);
+            return Err(AppError::Player(
+                "Downloaded update binary does not match this OS/CPU architecture; aborting update."
+                    .into(),
+            ));
+        }
+    }
+
     // Ensure permissions and replace running executable
     #[cfg(windows)]
     {
@@ -835,6 +1019,10 @@ pub async fn download_and_install_update(
             let _ = std::fs::remove_file(&temp_download_path);
         }
     }
+
+    // Persist pending welcome flag unconditionally on disk BEFORE notifying UI/exiting
+    // so the very next launch ALWAYS pops up the What's New modal!
+    record_pending_post_update_flag(target_version);
 
     let _ = tx.send(AppMessage::UpdateSuccess(target_version.to_string())).await;
     Ok(current_exe)
@@ -932,6 +1120,15 @@ mod tests {
         // 4. Local newer dev commit (local_ts > remote_ts) is never downgraded.
         let r4 = sample_release("v1.0.7-rolling", Some(body));
         assert!(evaluate_release_update(r4, "1.0.7", "9999999888888877777776666666555555544444", 2500).is_none());
+
+        // 5. Missing exact platform asset must NOT fall back to another architecture's binary.
+        let mut r5 = sample_release("v1.0.7-rolling", Some(body));
+        r5.assets = vec![ReleaseAsset {
+            name: "solus-other-arch-placeholder".to_string(),
+            browser_download_url: "https://example.com/solus-other".to_string(),
+            size: 1024,
+        }];
+        assert!(evaluate_release_update(r5, "1.0.6", "unknown", 0).is_none());
     }
 
     #[test]
@@ -973,7 +1170,7 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
         assert!(check_or_take_post_update_welcome_at(&path, "1.0.7", "1111111").is_none());
         assert!(path.exists());
 
-        // Recording an update stores plain-English summary for next launch
+        // Recording an update stores pending welcome for next launch
         let info = UpdateInfo {
             current_version: "1.0.7".to_string(),
             latest_version: "v1.0.8".to_string(),
@@ -991,25 +1188,45 @@ Automated build for commit `abcdef1`: feat(settings): add auto_fullscreen toggle
 
         // Subsequent launch does not re-show the same popup
         assert!(check_or_take_post_update_welcome_at(&path, "1.0.8", "2222222").is_none());
+
+        // Silent/immediate exit flag (`record_pending_post_update_flag_at`) MUST pop up on next launch
+        record_pending_post_update_flag_at(&path, "v2.1.0").unwrap();
+        let (label2, notes2) = check_or_take_post_update_welcome_at(&path, "2.1.0", "3333333").unwrap();
+        assert_eq!(label2, "v2.1.0");
+        assert!(!notes2.is_empty());
+        assert!(check_or_take_post_update_welcome_at(&path, "2.1.0", "3333333").is_none());
     }
 
     #[test]
     fn test_default_release_notes_and_pip_hud_commit_translation() {
         let notes = default_current_release_notes();
-        assert_eq!(notes.len(), 4);
-        assert!(notes.iter().any(|n| n.contains("MyAnimeList") && n.contains("Password Login") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("AniList") && n.contains("5 categories") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Status Labels on Watchlist Cards") && n.contains("Watch") && n.contains("How to use:")));
-        assert!(notes.iter().any(|n| n.contains("Status & List Picker Popup") && n.contains("'+'") && n.contains("How to use:")));
+        assert!(notes.len() >= 10, "v2.1.0 release notes should be rich and thorough");
+        assert!(notes.iter().any(|n| n.starts_with("[SECTION]")));
+        assert!(notes.iter().any(|n| n.contains("Turbo Stream Pre-Loading")));
+        assert!(notes.iter().any(|n| n.contains("Instant Y2K Anime Loading Cards")));
+        assert!(notes.iter().any(|n| n.contains("Built-In Terminal Video") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("All-In-One Offline Library") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Better Popup & Window Sizing") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Cover & Thumbnail Art Styles") && n.contains("How to use:")));
+        assert!(notes.iter().any(|n| n.contains("Reliable Player Info Display")));
+        assert!(notes.iter().any(|n| n.contains("Accurate Video Colors")));
+        assert!(notes.iter().any(|n| n.contains("Much Faster Episode Source Loading")));
+        assert!(notes.iter().any(|n| n.contains("Seamless GPU Split Overlay")));
         for n in &notes {
             let lower = n.to_ascii_lowercase();
             assert!(!lower.contains("plain english"), "should not mention plain english: {n}");
             assert!(!lower.contains("jargon"), "should not mention jargon: {n}");
+            assert!(!lower.contains("lanczos"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("semaphore"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("sighup"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("va-api"), "should stay free of technical jargon: {n}");
+            assert!(!lower.contains("dmabuf"), "should stay free of technical jargon: {n}");
         }
 
         let combined = simplify_release_notes(
-            "Automated build for commit `25ed768`: Sync all 5 tracker statuses into Watchlist with Solus status labels and Bento picker",
+            "Automated build for commit `955e836`: feat(subsync,shaders,ui): alass-core+earshot VAD v5 and unified libmpv mastering",
         );
-        assert!(combined.iter().any(|n| n.contains("Status & List Picker Popup")));
+        assert!(combined.iter().any(|n| n.contains("Voice-Synced Subtitles")));
+        assert!(combined.iter().any(|n| n.contains("4-Stage Video Mastering")));
     }
 }

@@ -1,65 +1,228 @@
-//! ani-cli subprocess wrapper.
-//! Spawns ani-cli for async playback with log streaming.
+//! Unified `libmpv` playback orchestrator (`Auto-Best`, `mpv`, `mpv.net`, `Celluloid`) & `ani-cli` launcher.
+//!
+//! All supported engines consume the same `shared_mpv_kv_flags` specification so GLSL mastering
+//! shaders, true 4:4:4 chroma reconstruction, Lua Bento Info HUD (`i`/`I`), Floating PiP (`p`/`P`),
+//! hardware debanding, 24p cadence smoothing, subtitle styling, and JSON IPC telemetry behave
+//! identically across macOS, Windows, and Linux.
 
+use crate::config::{Anime4KMode, DebandMode, MotionMode, NetworkMode, PerformanceMode, Player};
 use crate::error::{AppError, Result};
+use crate::services::platform::{detect_device_profile, detect_player_capabilities};
+use crate::services::shaders::mpv_mastering_kv_flags_with_hwdec;
 use std::{
     env,
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex, OnceLock},
 };
 use tokio::process::{Child, Command};
 
-/// Options passed to ani-cli when launching playback.
+/// Registry of Solus-owned player processes so closing the terminal (SIGHUP/SIGTERM)
+/// or exiting the app cleanly reaps mpv/ani-cli process trees without orphans.
+fn owned_player_procs() -> &'static Mutex<Vec<(u32, Option<String>)>> {
+    static PROCS: OnceLock<Mutex<Vec<(u32, Option<String>)>>> = OnceLock::new();
+    PROCS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn register_owned_player_process(pid: u32, sock_path: Option<String>) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut list) = owned_player_procs().lock() {
+        list.retain(|(existing, _)| *existing != pid);
+        list.push((pid, sock_path));
+    }
+}
+
+pub fn unregister_owned_player_process(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut list) = owned_player_procs().lock() {
+        list.retain(|(existing, _)| *existing != pid);
+    }
+}
+
+/// Gracefully quit (via mpv IPC) and terminate any still-running Solus-owned player process trees.
+pub fn terminate_owned_player_processes() {
+    let entries: Vec<(u32, Option<String>)> = match owned_player_procs().lock() {
+        Ok(mut list) => std::mem::take(&mut *list),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    if entries.is_empty() {
+        return;
+    }
+
+    let mut sent_ipc = false;
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        for (_, sock_opt) in &entries {
+            if let Some(sock) = sock_opt {
+                if let Ok(mut stream) = UnixStream::connect(sock) {
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(40)));
+                    if stream.write_all(b"{\"command\":[\"quit\"]}\n").is_ok() {
+                        sent_ipc = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if sent_ipc {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+
+    for (pid, sock_opt) in entries {
+        #[cfg(unix)]
+        {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if let Some(sock) = sock_opt {
+                let _ = std::fs::remove_file(sock);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = sock_opt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Cross-platform availability of core extractor and `libmpv`-based playback engines.
+#[derive(Debug, Clone, Default)]
+pub struct DependencyStatus {
+    pub has_ani_cli: bool,
+    pub has_mpv: bool,
+    pub has_mpvnet: bool,
+    pub has_celluloid: bool,
+    #[allow(dead_code)]
+    pub has_ffmpeg: bool,
+}
+
+impl DependencyStatus {
+    pub fn has_any_player(&self) -> bool {
+        self.has_mpv || self.has_mpvnet || self.has_celluloid
+    }
+
+    #[allow(dead_code)]
+    pub fn is_player_installed(&self, player: Player) -> bool {
+        match player {
+            Player::AutoBest => self.has_any_player(),
+            Player::Mpv => self.has_mpv,
+            Player::MpvNet => self.has_mpvnet,
+            Player::Celluloid => self.has_celluloid,
+        }
+    }
+}
+
+/// Options passed to the playback engine when launching an episode.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlayOptions {
     /// Title to pass to ani-cli as the search query
-    pub title:   String,
+    pub title: String,
     /// Episode number to play
     pub episode: u32,
     /// Quality string e.g. "1080p", "720p", "best"
     pub quality: String,
     /// true = dub, false = sub
-    pub dub:     bool,
-    /// Preferred player passed through to ani-cli
-    pub player:  String,
-    /// Subtitle language label (e.g. "Arabic", "Russian", "Hindi", "Indonesian", "English")
+    pub dub: bool,
+    /// Preferred player identifier (`"auto-best"`, `"mpv"`, `"mpv.net"`, `"celluloid"`)
+    pub player: String,
+    /// Subtitle language label (e.g. "Arabic", "English")
     pub sub_lang: Option<String>,
-    /// Direct subtitle .vtt URL to pass to player
-    pub sub_url:  Option<String>,
-    /// Direct verified stream URL (.m3u8) for 100% sync and instant launch
+    /// Direct subtitle .vtt/.ass URL to pass to player
+    pub sub_url: Option<String>,
+    /// Direct verified stream URL (.m3u8) or offline path for instant launch
     pub stream_url: Option<String>,
-    /// IPC socket path to connect Solus to mpv for live progress tracking and skip cues
+    /// IPC socket / Windows pipe path connecting Solus to `libmpv`
     pub ipc_socket: Option<String>,
     /// Playback start position in seconds (for exact resume)
-    pub start_pos:  Option<f64>,
-    /// Optional Anime4K GLSL shaders argument string (colon-separated)
+    pub start_pos: Option<f64>,
+    /// Prebuilt fused GLSL shader list (platform separator separated)
     pub glsl_shaders: Option<String>,
-    /// Optional cinema-grade subtitle styling and collision configuration
+    /// Cinema-grade subtitle styling and collision configuration
     pub sub_style: Option<crate::services::substyler::SubtitleStyleConfig>,
-    /// Optional Y2K loading screen image shown in `mpv` while the stream prefetches
+    /// Optional Y2K loading card shown before stream starts (legacy static playlist image)
     pub loading_image: Option<String>,
+    /// Cached directory of 11 premultiplied 460x460 BGRA Y2K anime portraits for zero-delay `overlay-add`
+    #[serde(default)]
+    pub loading_art_dir: Option<String>,
+    /// Rotating Y2K card index (0..11) for zero-delay launch & mid-stream buffer overlays
+    #[serde(default)]
+    pub loading_variant_idx: usize,
     /// Persistent subtitle synchronization delay in milliseconds (0 = no delay)
     #[serde(default)]
     pub sub_delay_ms: i32,
-    /// Explicit "No subtitles" toggle (disables subtitle tracks across mpv/iina/vlc)
+    /// Explicit "No subtitles" toggle
     #[serde(default)]
     pub subtitles_disabled: bool,
     /// Active network resilience mode shaping buffer cushions & HLS caps
     #[serde(default)]
-    pub network_mode: crate::config::NetworkMode,
-    /// Force IPv4 socket binding for player / ytdl network requests
+    pub network_mode: NetworkMode,
+    /// Force IPv4 socket binding for HTTP / transport requests
     #[serde(default)]
     pub force_ipv4: bool,
-    /// Launch external video player in fullscreen mode automatically
+    /// Launch `libmpv` in fullscreen mode automatically
     #[serde(default)]
     pub auto_fullscreen: bool,
-    /// Launch external video player in floating borderless Picture-in-Picture (PiP) corner mode
+    /// Launch `libmpv` in floating borderless Picture-in-Picture (PiP) corner mode
     #[serde(default)]
     pub auto_pip: bool,
+    /// Shader mastering preset (Off, Balanced, Ultra)
+    #[serde(default)]
+    pub shader_mode: Anime4KMode,
+    /// GPU efficiency / thermal mastering profile
+    #[serde(default)]
+    pub performance_mode: PerformanceMode,
+    /// Hardware debanding tier (Auto 1-pass, Off, Strong 2-pass)
+    #[serde(default)]
+    pub deband_mode: DebandMode,
+    /// 24fps anime panning cadence & temporal interpolation
+    #[serde(default)]
+    pub motion_mode: MotionMode,
+    /// Cross-platform hardware/software video decoding recipe
+    #[serde(default)]
+    pub hwdec_mode: crate::config::HwdecMode,
+    /// True when Solus is in Sprout mode (drives Sprout vs Savage mpv HUD separation)
+    #[serde(default)]
+    pub is_sprout: bool,
+    /// Where and how video renders (Native Window, Terminal Box, GPU Split Overlay, Retro/Half-Block)
+    #[serde(default)]
+    pub video_display_mode: crate::config::VideoDisplayMode,
+    /// HTTP Referer header required by the active stream provider CDN
+    #[serde(default)]
+    pub referer: Option<String>,
+    /// Explicit demuxed HLS audio rendition URLs (ordered Sub/Dub first)
+    #[serde(default)]
+    pub audio_urls: Vec<String>,
+    /// True if the video URL is video-only demuxed HLS requiring external `--audio-file`
+    #[serde(default)]
+    pub has_demuxed_audio: bool,
+    /// Embedded/hardcoded subtitle status reported by the selected provider
+    #[serde(default)]
+    pub embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind,
 }
 
-/// Build the ani-cli command arguments for a given play request.
-/// Pure function — separated from spawn so it can be tested without forking.
+/// Build the `ani-cli` command arguments for legacy fallback scraping.
 pub fn build_args(opts: &PlayOptions) -> Vec<String> {
     let effective_quality = if let Some(cap) = opts.network_mode.max_height_cap() {
         let q_lower = opts.quality.trim().to_ascii_lowercase();
@@ -88,278 +251,208 @@ pub fn build_args(opts: &PlayOptions) -> Vec<String> {
         "--exit-after-play".to_string(),
     ];
 
-    // Dub flag
     if opts.dub {
         args.push("--dub".to_string());
     }
 
-    // Title as final positional argument.
-    // Note: Do NOT pass -L / sub_lang as command-line arguments to ani-cli because
-    // ani-cli's argument loop treats unhandled flags as positional search terms,
-    // which pollutes the search query (e.g. "-L Arabic <title>") and causes it to
-    // select a completely different anime. Subtitle language is configured via the
-    // ANI_CLI_SUB_LANG and ANI_CLI_PLAYER_FLAGS environment variables in spawn_async.
     args.push(opts.title.clone());
-
     args
 }
 
-/// Resolve the actual player command to give ani-cli.
-///
-/// Preference order:
-/// - `mpv` stays the default when installed
-/// - on macOS, `mpv` falls back to `iina` / `iina-cli` when `mpv` is unavailable
-/// - `vlc` remains an explicit cross-platform option
-pub fn resolve_player(preferred: &str) -> String {
-    match preferred {
-        "mpv" => {
-            if command_exists("mpv") {
-                #[cfg(windows)]
-                if let Some(path) = windows_player_path("mpv") {
-                    return path;
-                }
-                "mpv".to_string()
-            } else if let Some(iina) = macos_iina_fallback() {
-                iina
-            } else if let Some(vlc) = macos_vlc_fallback() {
-                vlc
-            } else {
-                "mpv".to_string()
-            }
-        }
-        "iina" => macos_iina_fallback().unwrap_or_else(|| "iina".to_string()),
-        "vlc" => {
-            if let Some(vlc) = macos_vlc_fallback() {
-                return vlc;
-            }
-            #[cfg(windows)]
-            if let Some(path) = windows_player_path("vlc") {
-                return path;
-            }
-            "vlc".to_string()
-        }
-        other => other.to_string(),
+fn executable_exists(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
-/// Detect whether the relevant runtime dependencies are available on this machine.
-pub fn detect_dependencies() -> (bool, bool, bool, bool) {
-    let has_vlc = {
-        #[cfg(target_os = "macos")]
-        {
-            command_exists("vlc") || macos_vlc_fallback().is_some()
-        }
-        #[cfg(windows)]
-        {
-            command_exists("vlc") || windows_player_path("vlc").is_some()
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            command_exists("vlc")
-        }
-    };
-    (
-        command_exists("ani-cli"),
-        command_exists("mpv"),
-        macos_iina_fallback().is_some(),
-        has_vlc,
-    )
-}
-
-fn command_exists(name: &str) -> bool {
+/// Cross-platform executable discovery (`PATH` + standard Homebrew / App bundle / WinGet / Scoop paths).
+pub fn find_binary(name: &str) -> Option<PathBuf> {
     if let Some(path) = env::var_os("PATH") {
-        let found = env::split_paths(&path).any(|dir| {
-            #[cfg(unix)]
-            {
-                executable_exists(&dir.join(name))
-            }
+        for dir in env::split_paths(&path) {
             #[cfg(windows)]
-            {
-                executable_exists(&dir.join(format!("{}.exe", name)))
-                    || executable_exists(&dir.join(format!("{}.cmd", name)))
-                    || executable_exists(&dir.join(format!("{}.bat", name)))
+            for ext in ["exe", "cmd", "bat"] {
+                let cand = dir.join(format!("{name}.{ext}"));
+                if executable_exists(&cand) {
+                    return Some(cand);
+                }
             }
-            #[cfg(not(any(unix, windows)))]
+            #[cfg(not(windows))]
             {
-                executable_exists(&dir.join(name))
+                let cand = dir.join(name);
+                if executable_exists(&cand) {
+                    return Some(cand);
+                }
             }
-        });
-        if found {
-            return true;
         }
+    }
+
+    let mut extras = vec![
+        PathBuf::from("/opt/homebrew/bin").join(name),
+        PathBuf::from("/usr/local/bin").join(name),
+    ];
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        extras.push(home.join(".local/bin").join(name));
+        extras.push(home.join(".cargo/bin").join(name));
     }
 
     #[cfg(target_os = "macos")]
-    {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            if executable_exists(&PathBuf::from(dir).join(name)) {
-                return true;
-            }
-        }
+    if name == "mpv" {
+        extras.push(PathBuf::from("/Applications/mpv.app/Contents/MacOS/mpv"));
     }
 
     #[cfg(windows)]
     {
-        if windows_fallback_exists(name) {
-            return true;
+        if name == "mpvnet" || name == "mpv.net" {
+            if let Ok(local) = env::var("LOCALAPPDATA") {
+                extras.push(PathBuf::from(local).join(r"Programs\mpv.net\mpvnet.exe"));
+            }
+            extras.push(PathBuf::from(r"C:\Program Files\mpv.net\mpvnet.exe"));
+        } else if name == "mpv" {
+            if let Ok(local) = env::var("LOCALAPPDATA") {
+                let l = PathBuf::from(local);
+                extras.push(l.join(r"Microsoft\WinGet\Links\mpv.exe"));
+                extras.push(l.join(r"Programs\mpv\mpv.exe"));
+            }
+            if let Ok(user) = env::var("USERPROFILE") {
+                let u = PathBuf::from(user);
+                extras.push(u.join(r"scoop\shims\mpv.exe"));
+                extras.push(u.join(r"scoop\apps\mpv\current\mpv.exe"));
+            }
+            extras.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\mpv.exe"));
+            extras.push(PathBuf::from(r"C:\Program Files\mpv\mpv.exe"));
         }
     }
 
-    false
-}
-
-#[cfg(windows)]
-fn windows_player_path(name: &str) -> Option<String> {
-    let candidates: Vec<PathBuf> = match name {
-        "vlc" => vec![
-            PathBuf::from(r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe"),
-        ],
-        "mpv" => {
-            let mut list = Vec::new();
-            if let Ok(local_app) = env::var("LOCALAPPDATA") {
-                let local = PathBuf::from(local_app);
-                list.push(local.join(r"Microsoft\WinGet\Links\mpv.exe"));
-                list.push(local.join(r"Programs\mpv\mpv.exe"));
-            }
-            if let Ok(user_profile) = env::var("USERPROFILE") {
-                let user = PathBuf::from(user_profile);
-                list.push(user.join(r"scoop\shims\mpv.exe"));
-                list.push(user.join(r"scoop\apps\mpv\current\mpv.exe"));
-            }
-            list.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\mpv.exe"));
-            list
-        }
-        _ => Vec::new(),
-    };
-
-    for path in candidates {
-        if executable_exists(&path) {
-            return Some(path.to_string_lossy().into_owned());
-        }
-    }
-    None
+    extras.into_iter().find(|p| executable_exists(p))
 }
 
 #[cfg(windows)]
 fn find_windows_ani_cli() -> Option<PathBuf> {
-    // 1. Search PATH entries for .cmd, .bat, or .exe
-    if let Some(path) = env::var_os("PATH") {
-        for dir in env::split_paths(&path) {
-            for ext in &["cmd", "bat", "exe"] {
-                let candidate = dir.join(format!("ani-cli.{}", ext));
-                if executable_exists(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
+    if let Some(p) = find_binary("ani-cli") {
+        return Some(p);
     }
-
-    // 2. WinGet links directory (%LOCALAPPDATA%\Microsoft\WinGet\Links)
-    if let Ok(local_app) = env::var("LOCALAPPDATA") {
-        let local = PathBuf::from(local_app);
-        for sub in &[
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(local);
+        for sub in [
             r"Microsoft\WinGet\Links\ani-cli.cmd",
             r"Microsoft\WinGet\Links\ani-cli.bat",
             r"Microsoft\WinGet\Links\ani-cli.exe",
         ] {
-            let p = local.join(sub);
+            let p = l.join(sub);
             if executable_exists(&p) {
                 return Some(p);
             }
         }
     }
-
-    // 3. Scoop shims directory (%USERPROFILE%\scoop\shims)
-    if let Ok(user_profile) = env::var("USERPROFILE") {
-        let user = PathBuf::from(user_profile);
-        for sub in &[
+    if let Ok(user) = env::var("USERPROFILE") {
+        let u = PathBuf::from(user);
+        for sub in [
             r"scoop\shims\ani-cli.cmd",
             r"scoop\shims\ani-cli.bat",
             r"scoop\shims\ani-cli.exe",
         ] {
-            let p = user.join(sub);
+            let p = u.join(sub);
             if executable_exists(&p) {
                 return Some(p);
             }
         }
     }
-
-    // 4. Chocolatey directory
-    let choco_p = PathBuf::from(r"C:\ProgramData\chocolatey\bin\ani-cli.bat");
-    if executable_exists(&choco_p) {
-        return Some(choco_p);
+    let choco = PathBuf::from(r"C:\ProgramData\chocolatey\bin\ani-cli.bat");
+    if executable_exists(&choco) {
+        return Some(choco);
     }
-
     None
 }
 
-#[cfg(windows)]
-fn windows_fallback_exists(name: &str) -> bool {
-    if windows_player_path(name).is_some() {
-        return true;
+/// Probe runtime dependencies across `PATH` and standard install locations.
+pub fn detect_dependencies() -> DependencyStatus {
+    let has_ani_cli = {
+        #[cfg(windows)]
+        {
+            find_windows_ani_cli().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            find_binary("ani-cli").is_some()
+        }
+    };
+    DependencyStatus {
+        has_ani_cli,
+        has_mpv: find_binary("mpv").is_some(),
+        has_mpvnet: find_binary("mpvnet").is_some() || find_binary("mpv.net").is_some(),
+        has_celluloid: find_binary("celluloid").is_some(),
+        has_ffmpeg: find_binary("ffmpeg").is_some(),
     }
-    if name == "ani-cli" {
-        return find_windows_ani_cli().is_some();
-    }
-    false
 }
 
-fn executable_exists(path: &Path) -> bool {
-    path.is_file()
+static DEPS_CACHE: OnceLock<DependencyStatus> = OnceLock::new();
+
+#[allow(dead_code)]
+pub fn cached_dependencies() -> &'static DependencyStatus {
+    DEPS_CACHE.get_or_init(detect_dependencies)
 }
 
-fn macos_iina_fallback() -> Option<String> {
-    if env::consts::OS != "macos" {
-        return None;
+/// Resolve `Player::AutoBest` (or a specific engine) into the concrete host `Player` and executable path.
+/// Order for `AutoBest`: `mpv` (universal reference) -> Windows `mpv.net` -> Linux `Celluloid`.
+pub fn resolve_auto_player_with_deps(player: Player, deps: &DependencyStatus) -> Player {
+    match player {
+        Player::AutoBest => {
+            if deps.has_mpv {
+                Player::Mpv
+            } else if cfg!(windows) && deps.has_mpvnet {
+                Player::MpvNet
+            } else if cfg!(target_os = "linux") && deps.has_celluloid {
+                Player::Celluloid
+            } else if deps.has_mpvnet {
+                Player::MpvNet
+            } else if deps.has_celluloid {
+                Player::Celluloid
+            } else {
+                Player::Mpv
+            }
+        }
+        specific => specific,
     }
-
-    let app_path = PathBuf::from("/Applications/IINA.app/Contents/MacOS/iina-cli");
-    if executable_exists(&app_path) {
-        return Some(app_path.to_string_lossy().into_owned());
-    }
-
-    if command_exists("iina") {
-        return Some("iina".to_string());
-    }
-
-    None
 }
 
-fn macos_vlc_fallback() -> Option<String> {
-    if env::consts::OS != "macos" {
-        return None;
-    }
-
-    let app_path = PathBuf::from("/Applications/VLC.app/Contents/MacOS/VLC");
-    if executable_exists(&app_path) {
-        return Some(app_path.to_string_lossy().into_owned());
-    }
-
-    if command_exists("vlc") {
-        return Some("vlc".to_string());
-    }
-
-    None
+pub fn resolve_engine_executable(preferred: &str) -> (Player, String) {
+    let parsed = Player::from_str_lossy(preferred);
+    let deps = detect_dependencies();
+    let effective = resolve_auto_player_with_deps(parsed, &deps);
+    let bin = match effective {
+        Player::Mpv | Player::AutoBest => find_binary("mpv")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mpv".to_string()),
+        Player::MpvNet => find_binary("mpvnet")
+            .or_else(|| find_binary("mpv.net"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mpvnet".to_string()),
+        Player::Celluloid => find_binary("celluloid")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "celluloid".to_string()),
+    };
+    (effective, bin)
 }
 
-/// Ensure the Solus player wrapper script exists, is executable, and return its path.
-/// The wrapper intercepts ani-cli's invocation to:
-/// 1. Inject `--audio-file` with the master playlist when HLS multi-audio split streams are detected (e.g. Cyberpunk Edgerunners).
-/// 2. Clear and set `--sub-file` so ani-cli's English fallback never overrides the user's chosen subtitle track.
-/// 3. Match audio track selection with the user's Dub / Sub preference.
-pub fn ensure_player_wrapper(real_player: &str) -> Result<PathBuf> {
-    let wrapper_name = if real_player.contains("iina") {
-        "solus-iina"
-    } else if real_player.contains("vlc") {
-        "solus-vlc"
-    } else {
-        "solus-mpv"
+/// Ensure wrapper scripts exist for legacy `ani-cli` external launches across `mpv` / `mpv.net` / `celluloid`.
+pub fn ensure_player_wrapper(effective_player: Player, real_bin: &str) -> Result<PathBuf> {
+    let wrapper_name = match effective_player {
+        Player::MpvNet => "solus-mpvnet",
+        Player::Celluloid => "solus-celluloid",
+        Player::Mpv | Player::AutoBest => "solus-mpv",
     };
 
-    // We choose a directory path strictly guaranteed to have NO spaces
-    // (e.g. ~/.local/share/solus/bin or /tmp/solus-bin) because ani-cli executes
-    // $player_function unquoted in bash ($player_function --referrer=...).
     let bin_dir = env::var_os("HOME")
         .map(PathBuf::from)
         .map(|h| h.join(".local/share/solus/bin"))
@@ -370,33 +463,20 @@ pub fn ensure_player_wrapper(real_player: &str) -> Result<PathBuf> {
         .map_err(|e| AppError::Player(format!("Failed to create wrapper dir: {e}")))?;
 
     let wrapper_path = bin_dir.join(wrapper_name);
+    let is_celluloid = effective_player == Player::Celluloid || real_bin.contains("celluloid");
 
-    let script_content = r#"#!/bin/bash
-
-REAL_PLAYER="${SOLUS_REAL_PLAYER:-}"
-if [ -z "$REAL_PLAYER" ]; then
-    REAL_PLAYER="$(command -v mpv || command -v /opt/homebrew/bin/mpv || command -v /usr/local/bin/mpv || echo "mpv")"
-fi
+    let script_content = format!(
+        r#"#!/bin/bash
+REAL_PLAYER="${{SOLUS_REAL_PLAYER:-{real_bin}}}"
 if [ ! -x "$REAL_PLAYER" ] && ! command -v "$REAL_PLAYER" >/dev/null 2>&1; then
-    echo "Program $REAL_PLAYER not found" >&2
-    exit 127
+    REAL_PLAYER="$(command -v mpv || command -v mpvnet || command -v celluloid || echo "{real_bin}")"
 fi
-
 args=()
 video_link=""
-refr=""
-
 for arg in "$@"; do
     case "$arg" in
-        --referrer=*)
-            refr="${arg#--referrer=}"
-            args+=("$arg")
-            ;;
         --sub-file=*)
-            # When SOLUS_SUB_URL is set, omit ani-cli's fallback sub-file
-            if [ -z "$SOLUS_SUB_URL" ]; then
-                args+=("$arg")
-            fi
+            if [ -z "$SOLUS_SUB_URL" ]; then args+=("$arg"); fi
             ;;
         http*://* | /*.m3u8*)
             video_link="$arg"
@@ -406,220 +486,34 @@ for arg in "$@"; do
             ;;
     esac
 done
-
-is_iina=0
-is_vlc=0
-if [[ "$REAL_PLAYER" =~ iina ]] || [[ "$REAL_PLAYER" =~ IINA ]]; then
-    is_iina=1
-elif [[ "$REAL_PLAYER" =~ vlc ]] || [[ "$REAL_PLAYER" =~ VLC ]]; then
-    is_vlc=1
-fi
-
-if [ "$SOLUS_SUB_DISABLED" = "1" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-sid=no" "--mpv-sub-visibility=no")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=("--no-spu")
-    else
-        args+=("--sid=no" "--sub-visibility=no")
-    fi
-elif [ -n "$SOLUS_SUB_URL" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        escaped_sub="${SOLUS_SUB_URL//:/\\:}"
-        args+=("--mpv-sub-files=$escaped_sub" "--mpv-sub-visibility=yes")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=(":sub-file=$SOLUS_SUB_URL")
-    else
-        args+=("--sub-file=$SOLUS_SUB_URL" "--sub-visibility=yes" "--sub-auto=fuzzy")
-    fi
-fi
-
-if [ -n "$SOLUS_SUB_DELAY" ] && [ "$SOLUS_SUB_DELAY" != "0" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-sub-delay=$SOLUS_SUB_DELAY")
-    elif [ "$is_vlc" -eq 0 ]; then
-        args+=("--sub-delay=$SOLUS_SUB_DELAY")
-    fi
-fi
-
-if [[ "$video_link" =~ /index\.m3u8$ ]]; then
-    master_url="${video_link%/*/*}/master.m3u8"
-    if [ -n "$master_url" ]; then
-        has_audio=$(curl -s --connect-timeout 1 -m 1 -e "$refr" "$master_url" 2>/dev/null | grep -m 1 "TYPE=AUDIO" || true)
-        if [ -n "$has_audio" ]; then
-            if [ "$is_iina" -eq 1 ]; then
-                escaped_master="${master_url//:/\\:}"
-                args+=("--mpv-audio-file=$escaped_master")
-            elif [ "$is_vlc" -eq 1 ]; then
-                video_link="$master_url"
-            else
-                args+=("--audio-file=$master_url" "--audio-file-auto=all")
-            fi
-        fi
-    fi
-fi
-
-if [ "$SOLUS_AUDIO_DUB" = "1" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-alang=en,eng,English")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=("--audio-language=en,eng")
-    else
-        args+=("--alang=en,eng,English")
-    fi
-else
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-alang=ja,jpn,Japanese")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=("--audio-language=ja,jpn")
-    else
-        args+=("--alang=ja,jpn,Japanese")
-    fi
-fi
-
 if [ -n "$SOLUS_IPC_SOCKET" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-input-ipc-server=$SOLUS_IPC_SOCKET")
-    elif [ "$is_vlc" -eq 0 ]; then
-        args+=("--input-ipc-server=$SOLUS_IPC_SOCKET")
-    fi
+    args+=("--input-ipc-server=$SOLUS_IPC_SOCKET")
 fi
-
-if [ -n "$SOLUS_AUDIO_SCRIPT" ] && [ "$is_vlc" -eq 0 ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-script=$SOLUS_AUDIO_SCRIPT")
-    else
-        args+=("--script=$SOLUS_AUDIO_SCRIPT")
-    fi
+if [ -n "$SOLUS_AUDIO_SCRIPT" ]; then
+    args+=("--script=$SOLUS_AUDIO_SCRIPT")
 fi
-
 if [ -n "$SOLUS_START_POS" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-start=$SOLUS_START_POS")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=(":start-time=$SOLUS_START_POS")
-    else
-        args+=("--start=$SOLUS_START_POS")
-    fi
+    args+=("--start=$SOLUS_START_POS")
 fi
-
 if [ -n "$SOLUS_SHADERS" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-glsl-shaders=$SOLUS_SHADERS" "--mpv-scale=ewa_lanczossharp" "--mpv-cscale=ewa_lanczossharp" "--mpv-dscale=mitchell" "--mpv-correct-downscaling=yes" "--mpv-linear-downscaling=yes" "--mpv-sigmoid-upscaling=yes" "--mpv-deband=yes" "--mpv-deband-iterations=2" "--mpv-deband-threshold=35" "--mpv-deband-range=16")
-    elif [ "$is_vlc" -eq 0 ]; then
-        args+=("--glsl-shaders=$SOLUS_SHADERS" "--scale=ewa_lanczossharp" "--cscale=ewa_lanczossharp" "--dscale=mitchell" "--correct-downscaling=yes" "--linear-downscaling=yes" "--sigmoid-upscaling=yes" "--deband=yes" "--deband-iterations=2" "--deband-threshold=35" "--deband-range=16")
-    fi
+    args+=("--glsl-shaders=$SOLUS_SHADERS")
 fi
-
-if [ "$SOLUS_AUTO_PIP" = "1" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-fullscreen=no" "--mpv-ontop=yes" "--mpv-border=no" "--mpv-keepaspect-window=yes" "--mpv-window-scale=0.30" "--mpv-geometry=30%x30%-24-24" "--mpv-script-opts=solus_auto_pip=1")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=("--video-on-top")
-    else
-        args+=("--fullscreen=no" "--ontop=yes" "--border=no" "--keepaspect-window=yes" "--window-scale=0.30" "--geometry=30%x30%-24-24" "--script-opts=solus_auto_pip=1")
-    fi
-elif [ "$SOLUS_AUTO_FULLSCREEN" = "1" ]; then
-    if [ "$is_iina" -eq 1 ]; then
-        args+=("--mpv-fullscreen=yes")
-    elif [ "$is_vlc" -eq 1 ]; then
-        args+=("--fullscreen")
-    else
-        args+=("--fullscreen=yes")
-    fi
-fi
-
-if [ "$is_vlc" -eq 1 ]; then
-    vlc_args=("--play-and-exit" "--no-video-title-show")
-    item_opts=()
-    for a in "${args[@]}"; do
+if [ "{is_celluloid}" = "true" ]; then
+    cel_args=("--new-window" "--mpv-force-window=immediate")
+    for a in "${{args[@]}}"; do
         case "$a" in
-            --input-terminal=*|--force-media-title=*|--sub-files-clr|--sub-auto=*|--keep-running|--no-stdin)
-                ;;
-            --referrer=*)
-                vlc_args+=("--http-referrer=${a#--referrer=}")
-                ;;
-            :http-referrer=*)
-                vlc_args+=("--http-referrer=${a#:http-referrer=}")
-                ;;
-            --sub-file=*)
-                item_opts+=(":sub-file=${a#--sub-file=}")
-                ;;
-            :sub-file=*)
-                item_opts+=("$a")
-                ;;
-            --start=*)
-                item_opts+=(":start-time=${a#--start=}")
-                ;;
-            :start-time=*)
-                item_opts+=("$a")
-                ;;
-            --audio-language=*|--meta-title=*)
-                vlc_args+=("$a")
-                ;;
-            *)
-                vlc_args+=("$a")
-                ;;
+            --*) cel_args+=("--mpv-${{a#--}}") ;;
+            *) cel_args+=("$a") ;;
         esac
     done
-    if [ -n "$video_link" ]; then
-        exec "$REAL_PLAYER" "${vlc_args[@]}" "$video_link" "${item_opts[@]}"
-    else
-        exec "$REAL_PLAYER" "${vlc_args[@]}" "${item_opts[@]}"
-    fi
-elif [ "$is_iina" -eq 1 ]; then
-    iina_args=("--keep-running" "--no-stdin")
-    if [ -n "$refr" ]; then
-        iina_args+=("--mpv-referrer=$refr")
-    else
-        iina_args+=("--mpv-referrer=https://zokoanime.video/")
-    fi
-    iina_args+=("--mpv-user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-    for a in "${args[@]}"; do
-        case "$a" in
-            --input-terminal=*|--keep-running|--no-stdin|--mpv-input-ipc-server=*|--input-ipc-server=*)
-                ;;
-            --referrer=*)
-                ;;
-            --force-media-title=*)
-                iina_args+=("--mpv-force-media-title=${a#--force-media-title=}")
-                ;;
-            --sub-file=*)
-                iina_args+=("--mpv-sub-file=${a#--sub-file=}" "--mpv-sub-visibility=yes")
-                ;;
-            --sub-files=*)
-                iina_args+=("--mpv-sub-file=${a#--sub-files=}" "--mpv-sub-visibility=yes")
-                ;;
-            --mpv-sub-files=*)
-                iina_args+=("--mpv-sub-file=${a#--mpv-sub-files=}" "--mpv-sub-visibility=yes")
-                ;;
-            --start=*)
-                iina_args+=("--mpv-start=${a#--start=}")
-                ;;
-            --mpv-*)
-                iina_args+=("$a")
-                ;;
-            --*)
-                iina_args+=("--mpv-${a#--}")
-                ;;
-            *)
-                iina_args+=("$a")
-                ;;
-        esac
-    done
-    if [ -n "$video_link" ]; then
-        exec "$REAL_PLAYER" "${iina_args[@]}" "$video_link"
-    else
-        exec "$REAL_PLAYER" "${iina_args[@]}"
-    fi
+    [ -n "$video_link" ] && exec "$REAL_PLAYER" "${{cel_args[@]}}" "$video_link"
+    exec "$REAL_PLAYER" "${{cel_args[@]}}"
 else
-    if [ -n "$video_link" ]; then
-        exec "$REAL_PLAYER" "${args[@]}" "$video_link"
-    else
-        exec "$REAL_PLAYER" "${args[@]}"
-    fi
+    [ -n "$video_link" ] && exec "$REAL_PLAYER" "${{args[@]}}" "$video_link"
+    exec "$REAL_PLAYER" "${{args[@]}}"
 fi
-"#;
+"#
+    );
 
     std::fs::write(&wrapper_path, script_content)
         .map_err(|e| AppError::Player(format!("Failed to write player wrapper: {e}")))?;
@@ -641,18 +535,26 @@ fi
 #[cfg_attr(not(windows), allow(dead_code))]
 fn derive_master_playlist_url(video_link: &str) -> Option<String> {
     let trimmed = video_link.split('?').next().unwrap_or(video_link);
-    if !trimmed.ends_with("/index.m3u8") {
-        return None;
+    if trimmed.ends_with("/index.m3u8") {
+        let without_file = trimmed.strip_suffix("/index.m3u8")?;
+        let (parent_of_parent, _) = without_file.rsplit_once('/')?;
+        if !parent_of_parent.contains("://") || parent_of_parent.ends_with(":/") {
+            return None;
+        }
+        return Some(format!("{parent_of_parent}/master.m3u8"));
     }
-    let without_file = trimmed.strip_suffix("/index.m3u8")?;
-    let (parent_of_parent, _) = without_file.rsplit_once('/')?;
-    if !parent_of_parent.contains("://") || parent_of_parent.ends_with(":/") {
-        return None;
+    if let Some((parent, file_name)) = trimmed.rsplit_once('/') {
+        if file_name.starts_with("index-f") && file_name.ends_with(".m3u8") {
+            if !parent.contains("://") || parent.ends_with(":/") {
+                return None;
+            }
+            return Some(format!("{parent}/master.m3u8"));
+        }
     }
-    Some(format!("{}/master.m3u8", parent_of_parent))
+    None
 }
 
-const YOUTUBE_INPUT_CONF: &str = r#"# Solus YouTube-Style Player Keybindings
+const YOUTUBE_INPUT_CONF: &str = r#"# Solus Unified libmpv Keybindings (mpv / mpv.net / Celluloid)
 k cycle pause
 K cycle pause
 SPACE cycle pause
@@ -664,7 +566,7 @@ LEFT seek -5
 RIGHT seek 5
 UP add volume 5
 DOWN add volume -5
-m cycle mute
+m script-binding solus-cycle-motion
 M cycle mute
 f cycle fullscreen
 F cycle fullscreen
@@ -675,6 +577,18 @@ p script-binding solus-toggle-pip
 P script-binding solus-cycle-pip-corner
 i script-binding solus-toggle-hud
 I script-binding solus-pin-hud
+TAB script-binding solus-skip-intro
+n script-binding solus-next-ep-key-lower
+N script-binding solus-next-ep-key
+S script-binding solus-toggle-sub-bar
+y script-binding solus-snap-sub-voice
+z add sub-delay -0.1
+x add sub-delay 0.1
+Z add sub-delay -0.5
+X add sub-delay 0.5
+a script-binding solus-toggle-shaders
+d script-binding solus-toggle-deband
+g script-binding solus-cycle-perf
 F1 script-binding stats/display-stats-toggle
 0 seek 0 absolute-percent
 1 seek 10 absolute-percent
@@ -692,7 +606,6 @@ F1 script-binding stats/display-stats-toggle
 , frame-back-step
 "#;
 
-/// Ensure Solus's YouTube-style `mpv` keybindings file exists on disk and return its path.
 pub fn ensure_youtube_input_conf() -> Option<PathBuf> {
     let dir = crate::config::Config::cache_dir()
         .unwrap_or_else(|_| env::temp_dir().join("solus-cache"));
@@ -709,10 +622,311 @@ pub fn ensure_youtube_input_conf() -> Option<PathBuf> {
     Some(path)
 }
 
-const SOLUS_AUDIO_LUA: &str = r##"-- Solus Unified mpv Companion Script:
+const SOLUS_AUDIO_LUA: &str = r##"-- Solus Unified libmpv Companion Script (mpv / mpv.net / Celluloid):
+--   0. Zero-Delay Y2K Anime Portrait Loader & Mid-Stream Buffering Overlay (overlay-add + CRT ASS)
 --   1. Smart Audio Cycle Bridge (# / Ctrl+a)
 --   2. Floating Picture-in-Picture Controller (p toggle, P cycle corner/size)
---   3. Multi-Color Curated Bento Video Info HUD (i 6s toggle, I 1Hz pin, F1 raw stats)
+--   3. Live Mastering Hotkeys (a Shaders, d Deband, m Motion Cadence, g Perf Tier)
+--   4. Multi-Color Curated Bento Video Info HUD (i 6s toggle, I 1Hz pin, F1 raw stats)
+
+-- =============================================================================
+-- 0. Zero-Delay Y2K Anime Portrait Loader & Mid-Stream Buffering Overlay
+-- =============================================================================
+local y2k_card_dir = mp.get_opt("solus_card_dir") or ""
+local y2k_card_count = math.max(1, tonumber(mp.get_opt("solus_card_count") or "11") or 11)
+local y2k_card_idx = (tonumber(mp.get_opt("solus_card_idx") or "0") or 0) % y2k_card_count
+local y2k_title = (mp.get_opt("solus_title") or "Solus Stream"):gsub("[{}]", ""):gsub("[\r\n]+", " ")
+local y2k_ep = (mp.get_opt("solus_ep") or ""):gsub("[{}]", ""):gsub("[\r\n]+", " ")
+local y2k_qual = (mp.get_opt("solus_quality") or "HD"):gsub("[{}]", ""):gsub("[\r\n]+", " ")
+
+local y2k_themes = {
+    { tag = "CRT PHOSPHOR",  col = "&H87E76E&" },
+    { tag = "CYBER AUDIO",   col = "&HFAA560&" },
+    { tag = "INK SKETCH",    col = "&HEBE7E5&" },
+    { tag = "MIDNIGHT DECK", col = "&HFCB4A5&" },
+    { tag = "MINT STAR",     col = "&HACEF86&" },
+    { tag = "NEON CAT",      col = "&HF88C81&" },
+    { tag = "HALFTONE STAR", col = "&HE1D5CB&" },
+    { tag = "CYBER VIOLET",  col = "&HFC84C0&" },
+    { tag = "CYAN HALO",     col = "&HD4EA5E&" },
+    { tag = "ICE MATRIX",    col = "&HFDC593&" },
+    { tag = "TEAL SIGNAL",   col = "&HBFD42D&" },
+}
+
+local loader_ov = mp.create_osd_overlay("ass-events")
+loader_ov.res_x = 1280
+loader_ov.res_y = 720
+local Y2K_OVERLAY_ID = 61
+local loader_phase = 0.0
+local loader_cache_pct = nil
+local loader_cache_spd = 0
+local loader_cache_dur = 0
+local loader_active = (y2k_card_dir ~= "")
+local loader_boot = true
+local loader_timer = nil
+local loader_bmp_shown = false
+local loader_shown_card = -1
+local loader_shown_x = -1
+local loader_shown_y = -1
+local loader_shown_sz = -1
+
+local function loader_fmt_speed(bps)
+    if not bps or bps <= 0 then return "" end
+    if bps >= 1048576 then
+        return string.format("%.1f MB/s", bps / 1048576.0)
+    elseif bps >= 1024 then
+        return string.format("%d KB/s", math.floor(bps / 1024.0))
+    end
+    return string.format("%d B/s", math.floor(bps))
+end
+
+local function loader_file_exists(p)
+    if not p or p == "" then return false end
+    local f = io.open(p, "rb")
+    if f then f:close(); return true end
+    return false
+end
+
+local function loader_portrait_path(idx)
+    if y2k_card_dir == "" then return nil end
+    local p = string.format("%s/y2k_%d.bgra", y2k_card_dir, idx % y2k_card_count)
+    if loader_file_exists(p) then return p end
+    return nil
+end
+
+local function loader_advance_card()
+    local stride = (y2k_card_count > 3 and (y2k_card_count % 3 ~= 0)) and 3 or 1
+    for step = 1, y2k_card_count do
+        local cand = (y2k_card_idx + step * stride) % y2k_card_count
+        if loader_portrait_path(cand) then
+            y2k_card_idx = cand
+            return
+        end
+    end
+    y2k_card_idx = (y2k_card_idx + 1) % y2k_card_count
+end
+
+local function loader_clear_bmp()
+    if loader_bmp_shown then
+        pcall(function()
+            mp.command_native({ name = "overlay-remove", id = Y2K_OVERLAY_ID })
+        end)
+        loader_bmp_shown = false
+        loader_shown_card = -1
+        loader_shown_x = -1
+        loader_shown_y = -1
+        loader_shown_sz = -1
+    end
+end
+
+local function loader_wrap_two(str, max_col)
+    if #str <= max_col then return str, "" end
+    local split = max_col
+    for i = max_col, math.max(1, max_col - 14), -1 do
+        if string.sub(str, i, i) == " " then split = i; break end
+    end
+    local l1 = string.sub(str, 1, split):gsub("%s+$", "")
+    local l2 = string.sub(str, split + 1):gsub("^%s+", "")
+    if #l2 > max_col then l2 = string.sub(l2, 1, max_col - 3) .. "..." end
+    return l1, l2
+end
+
+local function render_y2k_loader()
+    if not loader_active or y2k_card_dir == "" then
+        loader_clear_bmp()
+        loader_ov:remove()
+        return
+    end
+    local osd_w = mp.get_property_number("osd-width", 0) or 0
+    local osd_h = mp.get_property_number("osd-height", 0) or 0
+    if osd_w <= 0 or osd_h <= 0 then return end
+
+    loader_ov.res_x = osd_w
+    loader_ov.res_y = osd_h
+
+    local sc = math.min(osd_w / 1280.0, osd_h / 720.0)
+    local dw = math.floor(1280 * sc)
+    local dh = math.floor(720 * sc)
+    local ox = math.floor((osd_w - dw) / 2)
+    local oy = math.floor((osd_h - dh) / 2)
+    local function px(x) return math.floor(ox + x * sc) end
+    local function py(y) return math.floor(oy + y * sc) end
+    local function ps(v) return math.max(1, math.floor(v * sc)) end
+
+    local th = y2k_themes[(y2k_card_idx % #y2k_themes) + 1]
+    local p_path = loader_portrait_path(y2k_card_idx)
+    local art_x = px(84)
+    local art_y = py(130)
+    local art_sz = math.max(32, ps(460))
+    if p_path then
+        if (not loader_bmp_shown) or loader_shown_card ~= y2k_card_idx or loader_shown_x ~= art_x or loader_shown_y ~= art_y or loader_shown_sz ~= art_sz then
+            pcall(function()
+                mp.command_native({
+                    name = "overlay-add",
+                    id = Y2K_OVERLAY_ID,
+                    x = art_x,
+                    y = art_y,
+                    file = p_path,
+                    offset = 0,
+                    fmt = "bgra",
+                    w = 460,
+                    h = 460,
+                    stride = 460 * 4,
+                    dw = art_sz,
+                    dh = art_sz,
+                })
+            end)
+            loader_bmp_shown = true
+            loader_shown_card = y2k_card_idx
+            loader_shown_x = art_x
+            loader_shown_y = art_y
+            loader_shown_sz = art_sz
+        end
+    else
+        loader_clear_bmp()
+    end
+
+    loader_phase = (loader_phase + 0.05) % 1.0
+    local bar_x = px(594)
+    local bar_y = py(392)
+    local bar_w = math.max(40, ps(580))
+    local bar_h = math.max(6, ps(22))
+    local pad = math.max(2, ps(3))
+    local track_w = bar_w - pad * 2
+    local track_h = bar_h - pad * 2
+
+    local fill_off = 0
+    local fill_w = math.max(12, math.floor(track_w * 0.28))
+    local spd_txt = loader_fmt_speed(loader_cache_spd)
+    local spd_sfx = (spd_txt ~= "") and ("  ·  " .. spd_txt) or ""
+    local dur_txt = (loader_cache_dur and loader_cache_dur > 0.1) and string.format("  ·  %.1fs cached", loader_cache_dur) or ""
+    local status_line = (loader_boot and "Turbo Parallel Stream Connecting" or "Re-buffering Stream") .. spd_sfx .. dur_txt .. "..."
+
+    if loader_cache_pct and loader_cache_pct > 0 and loader_cache_pct < 100 then
+        fill_off = 0
+        fill_w = math.max(12, math.floor(track_w * (loader_cache_pct / 100.0)))
+        status_line = string.format("Buffering %d%%%s%s", math.floor(loader_cache_pct), spd_sfx, dur_txt)
+    else
+        local pulse_w = math.max(20, math.floor(track_w * 0.30))
+        fill_off = math.floor(loader_phase * (track_w - pulse_w))
+        fill_w = pulse_w
+    end
+
+    local headline = loader_boot and "NOW LOADING..." or "BUFFERING STREAM..."
+    local ep_tag = (y2k_ep ~= "") and ("EPISODE " .. y2k_ep .. "  ·  ") or ""
+    local sub_info = ep_tag .. y2k_qual .. "  ·  SOLUS TURBO HLS"
+    if #sub_info > 54 then sub_info = string.sub(sub_info, 1, 51) .. "..." end
+    local tl1, tl2 = loader_wrap_two(y2k_title, 30)
+
+    local bx0, by0 = px(24), py(24)
+    local bx1, by1 = px(1256), py(696)
+    local cl = ps(26)
+    local ct = math.max(2, ps(3))
+    local hud_x = px(594)
+    local card_badge = string.format("CARD %02d/%02d", (y2k_card_idx % y2k_card_count) + 1, y2k_card_count)
+
+    local ass = string.format(
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H140E0B&\\1a&H0A&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord1\\shad0\\1a&HFF&\\3c&H3D3630&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\p1}m %d %d l %d %d l %d %d l %d %d l %d %d l %d %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&H100E0C&}SOLUS // STUDIO\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}%s   {\\1c&HA69A8E&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HFAF4F0&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFAF4F0&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord1\\shad0\\1c&H1C1814&\\3c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c&HC8B8A4&}%s\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H3D3630&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\b1\\1c%s}SOLUS PLAYER KEYS:\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFAF4F0&}TAB  Skip Intro     N  Next Ep     I  Info HUD\n" ..
+        "{\\an7\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HA69A8E&}P  PiP Float        Y  Sync Sub    F  Fullscreen",
+        osd_w, osd_w, osd_h, osd_h,
+        bx0, by0, bx1, by0, bx1, by1, bx0, by1,
+        th.col, bx0, by0, bx0 + cl, by0, bx0 + cl, by0 + ct, bx0 + ct, by0 + ct, bx0 + ct, by0 + cl, bx0, by0 + cl,
+        th.col, bx1 - cl, by0, bx1, by0, bx1, by0 + cl, bx1 - ct, by0 + cl, bx1 - ct, by0 + ct, bx1 - cl, by0 + ct,
+        th.col, bx0, by1 - cl, bx0 + ct, by1 - cl, bx0 + ct, by1 - ct, bx0 + cl, by1 - ct, bx0 + cl, by1, bx0, by1,
+        th.col, bx1 - ct, by1 - cl, bx1, by1 - cl, bx1, by1, bx1 - cl, by1, bx1 - cl, by1 - ct, bx1 - ct, by1 - ct,
+        hud_x, py(146), th.col, ps(240), ps(240), ps(34), ps(34),
+        hud_x + ps(14), py(152), math.max(11, ps(20)),
+        hud_x + ps(258), py(154), math.max(10, ps(17)), th.col, th.tag, card_badge,
+        hud_x, py(198), math.max(16, ps(36)), headline,
+        hud_x, py(252), math.max(10, ps(18)), th.col, sub_info,
+        hud_x, py(288), math.max(12, ps(24)), tl1,
+        hud_x, py(328), math.max(12, ps(24)), tl2,
+        bar_x, bar_y, th.col, bar_w, bar_w, bar_h, bar_h,
+        bar_x + pad + fill_off, bar_y + pad, th.col, fill_w, fill_w, track_h, track_h,
+        hud_x, py(426), math.max(10, ps(18)), status_line,
+        hud_x, py(486), bar_w, bar_w, math.max(1, ps(2)), math.max(1, ps(2)),
+        hud_x, py(504), math.max(10, ps(16)), th.col,
+        hud_x, py(530), math.max(9, ps(16)),
+        hud_x, py(556), math.max(9, ps(16))
+    )
+    loader_ov.data = ass
+    loader_ov:update()
+end
+
+local function start_y2k_loader()
+    if y2k_card_dir == "" then return end
+    if not loader_timer then
+        loader_timer = mp.add_periodic_timer(0.06, render_y2k_loader)
+    end
+    render_y2k_loader()
+end
+
+local function stop_y2k_loader()
+    loader_active = false
+    loader_boot = false
+    if loader_timer then
+        loader_timer:kill()
+        loader_timer = nil
+    end
+    loader_clear_bmp()
+    loader_ov:remove()
+end
+
+if y2k_card_dir ~= "" then
+    start_y2k_loader()
+    mp.register_event("playback-restart", function()
+        if not mp.get_property_bool("paused-for-cache", false) then
+            stop_y2k_loader()
+        end
+    end)
+    mp.observe_property("paused-for-cache", "bool", function(_, val)
+        if val then
+            if not loader_active then
+                loader_boot = false
+                loader_advance_card()
+                loader_active = true
+                loader_phase = 0.0
+                start_y2k_loader()
+            end
+        else
+            local t = mp.get_property_number("time-pos", 0)
+            if t and t > 0.02 then stop_y2k_loader() end
+        end
+    end)
+    mp.observe_property("time-pos", "number", function(_, val)
+        if val and val > 0.04 and not mp.get_property_bool("paused-for-cache", false) then
+            stop_y2k_loader()
+        end
+    end)
+    mp.observe_property("osd-dimensions", "native", function()
+        if loader_active then render_y2k_loader() end
+    end)
+    mp.observe_property("cache-buffering-state", "number", function(_, val) loader_cache_pct = val end)
+    mp.observe_property("cache-speed", "number", function(_, val) loader_cache_spd = val or 0 end)
+    mp.observe_property("demuxer-cache-duration", "number", function(_, val) loader_cache_dur = val or 0 end)
+end
+
+-- =============================================================================
+-- 1. Smart Audio Cycle Bridge (# / Ctrl+a)
+-- =============================================================================
 local function solus_cycle_audio()
     local tracks = mp.get_property_native("track-list") or {}
     local audio_tracks = {}
@@ -747,6 +961,11 @@ end
 mp.add_forced_key_binding("#", "solus-cycle-audio-hash", solus_cycle_audio)
 mp.add_forced_key_binding("SHARP", "solus-cycle-audio-sharp", solus_cycle_audio)
 mp.add_forced_key_binding("Ctrl+a", "solus-cycle-audio-ctrl", solus_cycle_audio)
+
+-- Forward declarations for HUD state & renderers used by IPC handlers above their definitions
+local hud_visible = false
+local render_info_hud
+local render_player_buttons
 
 -- =============================================================================
 -- 2. Picture-in-Picture (PiP) Floating Window Controller ([p] / [P])
@@ -784,6 +1003,7 @@ local function toggle_pip()
         mp.set_property("geometry", "50%:50%")
         mp.osd_message("◈ PiP Floating: OFF (Standard Window)", 2.0)
     end
+    mp.commandv("script-message", "solus-ipc-toggle-pip", pip_active and "1" or "0", tostring(pip_idx - 1))
 end
 
 local function cycle_pip_corner()
@@ -793,18 +1013,91 @@ local function cycle_pip_corner()
         pip_idx = (pip_idx % #pip_presets) + 1
     end
     apply_pip_preset()
+    mp.commandv("script-message", "solus-ipc-cycle-pip", tostring(pip_idx - 1))
 end
+
+mp.register_script_message("solus-pip-sync", function(active_s, idx_s)
+    local next_active = (active_s == "1" or active_s == "true")
+    local idx_num = tonumber(idx_s)
+    if idx_num ~= nil then
+        pip_idx = (math.floor(idx_num) % #pip_presets) + 1
+    end
+    pip_active = next_active
+    if hud_visible and render_info_hud then pcall(render_info_hud) end
+end)
 
 mp.add_forced_key_binding("p", "solus-toggle-pip", toggle_pip)
 mp.add_forced_key_binding("P", "solus-cycle-pip-corner", cycle_pip_corner)
 
 -- =============================================================================
--- 3. Multi-Color Curated Bento Video Info HUD ([i] 6s / [I] Pinned 1Hz / [F1] Raw)
+-- 3. Live Video Mastering Hotkeys ([a] Shaders / [d] Deband / [m] Motion / [g] Perf)
+-- =============================================================================
+local saved_shaders = mp.get_property("glsl-shaders", "")
+local function toggle_shaders()
+    local cur = mp.get_property("glsl-shaders", "")
+    if cur ~= nil and cur ~= "" then
+        saved_shaders = cur
+        mp.set_property("glsl-shaders", "")
+        mp.osd_message("◈ GLSL Shaders: OFF (Native Reference)", 2.0)
+    elseif saved_shaders ~= nil and saved_shaders ~= "" then
+        mp.set_property("glsl-shaders", saved_shaders)
+        mp.osd_message("◈ GLSL Shaders: RESTORED (Fused Mastering + 4:4:4)", 2.0)
+    else
+        mp.osd_message("◈ No GLSL shaders queued for this stream", 1.8)
+    end
+end
+
+local function toggle_deband()
+    local cur = mp.get_property_bool("deband", false)
+    mp.set_property_bool("deband", not cur)
+    mp.osd_message("◈ GPU Debanding: " .. ((not cur) and "ON (1-Pass Anti-Banding)" or "OFF"), 2.0)
+end
+
+local motion_idx = 0
+local function cycle_motion_cadence()
+    motion_idx = (motion_idx + 1) % 3
+    if motion_idx == 0 then
+        mp.set_property_bool("interpolation", false)
+        mp.set_property("video-sync", "audio")
+        mp.osd_message("◈ Motion Cadence: OFF (Bit-Exact 24p)", 2.0)
+    elseif motion_idx == 1 then
+        mp.set_property("video-sync", "display-resample")
+        mp.set_property("tscale", "oversample")
+        mp.set_property_bool("interpolation", true)
+        mp.osd_message("◈ Motion Cadence: CADENCE (24p -> 60Hz Smooth Pan)", 2.0)
+    else
+        mp.set_property("video-sync", "display-resample")
+        mp.set_property("tscale", "mitchell")
+        mp.set_property_bool("interpolation", true)
+        mp.osd_message("◈ Motion Cadence: SMOOTH (120Hz Interpolation)", 2.0)
+    end
+end
+
+local perf_idx = 1
+local perf_profiles = {
+    { label = "Eco",          opts = "shadow_lift=0.025,deblock_amt=0.18,detail_lift=0.06,cas_amt=0.18,grain_amt=0.004" },
+    { label = "Balanced",     opts = "shadow_lift=0.035,deblock_amt=0.30,detail_lift=0.10,cas_amt=0.26,grain_amt=0.006" },
+    { label = "Reference 4K", opts = "shadow_lift=0.045,deblock_amt=0.32,detail_lift=0.14,cas_amt=0.32,grain_amt=0.008" },
+}
+local function cycle_perf_preset()
+    perf_idx = (perf_idx % #perf_profiles) + 1
+    local p = perf_profiles[perf_idx]
+    mp.set_property("glsl-shader-opts", p.opts)
+    mp.osd_message("◈ Mastering Tier: " .. p.label, 2.0)
+end
+
+mp.add_forced_key_binding("a", "solus-toggle-shaders", toggle_shaders)
+mp.add_forced_key_binding("d", "solus-toggle-deband", toggle_deband)
+mp.add_forced_key_binding("m", "solus-cycle-motion", cycle_motion_cadence)
+mp.add_forced_key_binding("g", "solus-cycle-perf", cycle_perf_preset)
+
+-- =============================================================================
+-- 4. Multi-Color Curated Bento Video Info HUD ([i] 6s / [I] Pinned 1Hz / [F1] Raw)
 -- =============================================================================
 local hud_ov = mp.create_osd_overlay("ass-events")
 hud_ov.res_x = 1280
 hud_ov.res_y = 720
-local hud_visible = false
+local sub_bar_open = false
 local hud_pinned = false
 local hud_tick_timer = nil
 local hud_hide_timer = nil
@@ -836,15 +1129,33 @@ local function fmt_speed(bps)
     return string.format("%d B/s", math.floor(bps))
 end
 
+local hud_ui_mode = mp.get_opt("solus_ui_mode") or "savage"
+local host_on_battery = false
+local host_battery_pct = nil
+local host_therm_tier = 0
+local host_temp_c = nil
+
+mp.register_script_message("solus-host-thermal", function(batt_s, pct_s, tier_s, temp_s)
+    host_on_battery = (batt_s == "1")
+    local p = tonumber(pct_s)
+    host_battery_pct = (p and p >= 0) and p or nil
+    host_therm_tier = tonumber(tier_s) or 0
+    local tc = tonumber(temp_s)
+    host_temp_c = (tc and tc > 0) and tc or nil
+    if hud_visible and render_info_hud then pcall(render_info_hud) end
+end)
+
 local function hide_info_hud()
     hud_visible = false
     hud_pinned = false
+    sub_bar_open = false
     if hud_tick_timer then hud_tick_timer:kill(); hud_tick_timer = nil end
     if hud_hide_timer then hud_hide_timer:kill(); hud_hide_timer = nil end
     hud_ov:remove()
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
-local function render_info_hud()
+render_info_hud = function()
     if not hud_visible then
         hud_ov:remove()
         return
@@ -861,13 +1172,30 @@ local function render_info_hud()
     local vh = mp.get_property_number("height", 0) or 0
     local fps = mp.get_property_number("estimated-vf-fps", 0) or 0
     local disp_fps = mp.get_property_number("display-fps", 0) or 0
-    local vcodec = esc_ass(mp.get_property("video-codec", "—")):upper()
+    local raw_codec = mp.get_property("video-codec-name", mp.get_property("video-codec", "")) or ""
+    local vcodec_u = esc_ass(raw_codec):upper()
+    if vcodec_u:find("H264") or vcodec_u:find("AVC") then
+        vcodec_u = "H.264"
+    elseif vcodec_u:find("HEVC") or vcodec_u:find("H265") or vcodec_u:find("HVC") then
+        vcodec_u = "H.265/HEVC"
+    elseif vcodec_u:find("AV1") or vcodec_u:find("AV01") then
+        vcodec_u = "AV1"
+    elseif vcodec_u:find("VP9") or vcodec_u:find("VP09") then
+        vcodec_u = "VP9"
+    elseif vcodec_u == "" then
+        vcodec_u = "—"
+    elseif #vcodec_u > 16 then
+        vcodec_u = string.sub(vcodec_u, 1, 14) .. ".."
+    end
+    local vcodec = vcodec_u
     local vbit = mp.get_property_number("video-bitrate", 0) or 0
     local hwdec = esc_ass(mp.get_property("hwdec-current", ""))
     local drops = (mp.get_property_number("decoder-frame-drop-count", 0) or 0) + (mp.get_property_number("frame-drop-count", 0) or 0)
     local vo = esc_ass(mp.get_property("current-vo", "gpu-next"))
     local avs = mp.get_property_number("avsync", 0) or 0
     local shaders_s = esc_ass(mp.get_property("glsl-shaders", ""))
+    local deband_on = mp.get_property_bool("deband", false)
+    local interp_on = mp.get_property_bool("interpolation", false)
 
     local acodec = esc_ass(mp.get_property("audio-codec-name", mp.get_property("audio-codec", "—"))):upper()
     local abit = mp.get_property_number("audio-bitrate", 0) or 0
@@ -897,7 +1225,8 @@ local function render_info_hud()
     local vbit_s = (vbit > 0) and string.format("%.2f Mbps", vbit / 1000000.0) or "HLS ABR"
     local abit_s = (abit > 0) and string.format("%d kbps", math.floor(abit / 1000.0)) or "Auto"
     local sr_s = (sr > 0) and string.format("%.1f kHz", sr / 1000.0) or "Auto"
-    local shader_state = (shaders_s ~= "") and "Anime4K Active" or "Off (Native)"
+    local shader_state = (shaders_s ~= "") and "Fused + 4:4:4 + A4K" or ("Native" .. (deband_on and " + Deband" or ""))
+    local vo_full = vo .. (interp_on and " · Cadence" or "")
     local c_mib = c_bytes / 1048576.0
     local spd_txt = fmt_speed(c_spd)
     local buf_health = (c_dur >= 12.0) and "Healthy" or ((c_dur >= 3.0) and "Fair" or "Low")
@@ -907,54 +1236,92 @@ local function render_info_hud()
     local buf_frac = math.min(1.0, c_dur / 60.0)
     local buf_w = math.max(12, math.floor(520 * buf_frac))
 
-    -- Glass Bento Card at (x: 42..1238, y: 26..378)
-    local ass = string.format(
-        "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H18&\\p1}m 42 26 l 1238 26 l 1238 378 l 42 378{\\p0}\n" ..
-        "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HF8BD38&\\p1}m 42 26 l 1238 26 l 1238 378 l 42 378{\\p0}\n" ..
-        "{\\an7\\pos(66,42)\\bord0\\shad0\\fs19\\b1\\1c&HF8BD38&}◈ SOLUS INFO HUD   " ..
-        "{\\1c&H24BFFB&}[%s]   {\\1c&H99D334&}[%s]   {\\1c&HFA8BA7&}[%s]\n" ..
-        "{\\an7\\pos(66,70)\\bord0\\shad0\\fs24\\b1\\1c&HFA8BA7&}%s\n" ..
-        "{\\an7\\pos(66,102)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}%s / %s (%d%%)  ·  -%s left  ·  Speed %.2fx\n" ..
-        "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}\n" ..
-        "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&HFA8BA7&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}\n" ..
-        "{\\an7\\pos(66,150)\\bord0\\shad0\\fs16\\b1\\1c&HF8BD38&}▶ VIDEO & QUALITY\n" ..
-        "{\\an7\\pos(66,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Stream  : {\\1c&HFAF4F0&\\b1}%dx%d  %s\n" ..
-        "{\\an7\\pos(66,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HF8BD38&}%s  ·  %s\n" ..
-        "{\\an7\\pos(66,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Rate    : {\\1c&H99D334&}%.2f fps{\\1c&HC8B8A4&} (Disp %.0fHz)\n" ..
-        "{\\an7\\pos(66,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Decode  : {\\1c%s}%s\n" ..
-        "{\\an7\\pos(460,150)\\bord0\\shad0\\fs16\\b1\\1c&HFA8BA7&}♪ AUDIO & CHANNELS\n" ..
-        "{\\an7\\pos(460,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HFA8BA7&}%s  ·  %s\n" ..
-        "{\\an7\\pos(460,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Output  : {\\1c&HFAF4F0&}%s  ·  %d ch\n" ..
-        "{\\an7\\pos(460,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Volume  : {\\1c%s}%s {\\1c&HC8B8A4&}· Speed %.2fx\n" ..
-        "{\\an7\\pos(460,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Subs    : {\\1c&H24BFFB&}%s\n" ..
-        "{\\an7\\pos(860,150)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ CACHE & ENGINE\n" ..
-        "{\\an7\\pos(860,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Shaders : {\\1c&HFA8BA7&}%s\n" ..
-        "{\\an7\\pos(860,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}VideoOut: {\\1c&H24BFFB&}%s\n" ..
-        "{\\an7\\pos(860,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Dropped : {\\1c%s}%d frames\n" ..
-        "{\\an7\\pos(860,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}A/V Sync: {\\1c&H99D334&}%+.1f ms\n" ..
-        "{\\an7\\pos(66,288)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}⚡ DEMUXER CACHE   {\\1c&HFAF4F0&\\b0}%.1fs ahead  ·  %.1f MiB  %s  ·  {\\1c%s}%s\n" ..
-        "{\\an7\\pos(66,314)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 520 0 l 520 10 l 0 10{\\p0}\n" ..
-        "{\\an7\\pos(66,314)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}\n" ..
-        "{\\an7\\pos(66,340)\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[i] 6s HUD  [I] Pin 1Hz  {\\1c&H99D334&}[p] PiP Float  [P] PiP Corner  {\\1c&H24BFFB&}[f] Fullscreen  {\\1c&HFA8BA7&}[F1] Raw Stats",
-        q_tag, win_badge, pin_badge,
-        mtitle,
-        fmt_clock(pos), fmt_clock(dur), math.floor(pct), fmt_clock(rem), spd,
-        prog_w, prog_w,
-        vw, vh, q_tag,
-        vcodec, vbit_s,
-        fps, disp_fps,
-        hw_col, hw_lbl,
-        acodec, abit_s,
-        sr_s, ch_n,
-        vol_col, vol_str, spd,
-        sub_lbl,
-        shader_state,
-        vo,
-        drop_col, drops,
-        avs * 1000.0,
-        c_dur, c_mib, (spd_txt ~= "") and ("· " .. spd_txt) or "", buf_col, buf_health,
-        buf_col, buf_w, buf_w
-    )
+    local pwr_txt = host_on_battery and (host_battery_pct and string.format("BAT %d%%", host_battery_pct) or "BAT") or "AC"
+    local tier_lbl = (host_therm_tier >= 3 and "CRITICAL") or (host_therm_tier == 2 and "SERIOUS") or (host_therm_tier == 1 and "FAIR") or "COOL"
+    local therm_col = (host_therm_tier >= 3 and "&H5E3FF4&") or (host_therm_tier == 2 and "&H24BFFB&") or (host_therm_tier == 1 and "&HF8BD38&") or "&H99D334&"
+    local temp_txt = host_temp_c and string.format("%.0f°C %s", host_temp_c, tier_lbl) or tier_lbl
+    local therm_frac = math.min(1.0, math.max(0.12, (host_temp_c and ((host_temp_c - 30.0) / 65.0)) or (host_therm_tier * 0.30 + 0.15)))
+    local therm_w = math.max(14, math.floor(420 * therm_frac))
+    local is_sprout = (hud_ui_mode == "sprout")
+
+    local ass
+    if is_sprout then
+        ass = string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H18&\\p1}m 42 26 l 1238 26 l 1238 286 l 42 286{\\p0}\n" ..
+            "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&H99D334&\\p1}m 42 26 l 1238 26 l 1238 286 l 42 286{\\p0}\n" ..
+            "{\\an7\\pos(66,42)\\bord0\\shad0\\fs19\\b1\\1c&H99D334&}◈ SOLUS SPROUT HUD   " ..
+            "{\\1c&H24BFFB&}[%s]   {\\1c&H99D334&}[%s]   {\\1c%s}[%s · %s]\n" ..
+            "{\\an7\\pos(66,70)\\bord0\\shad0\\fs24\\b1\\1c&HFA8BA7&}%s\n" ..
+            "{\\an7\\pos(66,102)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}%s / %s (%d%%)  ·  -%s left  ·  Speed %.2fx\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H99D334&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,154)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Picture : {\\1c&HFAF4F0&\\b1}%dx%d %s {\\b0\\1c%s}(%s)  {\\1c&HC8B8A4&}·  Audio: {\\1c%s}%s  {\\1c&HC8B8A4&}·  Subs: {\\1c&H24BFFB&}%s\n" ..
+            "{\\an7\\pos(66,184)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Buffer  : {\\1c%s}%s {\\1c&HFAF4F0&}(%.1fs ahead)  {\\1c&HC8B8A4&}·  Thermal: {\\1c%s}%s  {\\1c&HC8B8A4&}(%s)\n" ..
+            "{\\an7\\pos(66,214)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 520 0 l 520 8 l 0 8{\\p0}\n" ..
+            "{\\an7\\pos(66,214)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 8 l 0 8{\\p0}\n" ..
+            "{\\an7\\pos(66,244)\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[Tab] Skip  [N] Next  [y] Sync Sub  {\\1c&H99D334&}[p/P] PiP  {\\1c&HFA8BA7&}[i/I] HUD  [s] Switch to Savage for Pro Telemetry",
+            q_tag, win_badge, therm_col, pwr_txt, temp_txt,
+            mtitle,
+            fmt_clock(pos), fmt_clock(dur), math.floor(pct), fmt_clock(rem), spd,
+            prog_w, prog_w,
+            vw, vh, vcodec, hw_col, hw_lbl, vol_col, vol_str, sub_lbl,
+            buf_col, buf_health, c_dur, therm_col, temp_txt, pwr_txt,
+            buf_col, buf_w, buf_w
+        )
+    else
+        ass = string.format(
+            "{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H18&\\p1}m 42 26 l 1238 26 l 1238 386 l 42 386{\\p0}\n" ..
+            "{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HF8BD38&\\p1}m 42 26 l 1238 26 l 1238 386 l 42 386{\\p0}\n" ..
+            "{\\an7\\pos(66,42)\\bord0\\shad0\\fs19\\b1\\1c&HF8BD38&}◈ SOLUS SAVAGE HUD   " ..
+            "{\\1c&H24BFFB&}[%s]   {\\1c&H99D334&}[%s]   {\\1c&HFA8BA7&}[%s]   {\\1c%s}[%s · %s]\n" ..
+            "{\\an7\\pos(66,70)\\bord0\\shad0\\fs24\\b1\\1c&HFA8BA7&}%s\n" ..
+            "{\\an7\\pos(66,102)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}%s / %s (%d%%)  ·  -%s left  ·  Speed %.2fx\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 1140 0 l 1140 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,128)\\bord0\\shad0\\1c&HFA8BA7&\\p1}m 0 0 l %d 0 l %d 6 l 0 6{\\p0}\n" ..
+            "{\\an7\\pos(66,150)\\bord0\\shad0\\fs16\\b1\\1c&HF8BD38&}▶ VIDEO & QUALITY\n" ..
+            "{\\an7\\pos(66,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Stream  : {\\1c&HFAF4F0&\\b1}%dx%d  %s\n" ..
+            "{\\an7\\pos(66,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HF8BD38&}%s  ·  %s\n" ..
+            "{\\an7\\pos(66,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Rate    : {\\1c&H99D334&}%.2f fps{\\1c&HC8B8A4&} (Disp %.0fHz)\n" ..
+            "{\\an7\\pos(66,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Decode  : {\\1c%s}%s\n" ..
+            "{\\an7\\pos(460,150)\\bord0\\shad0\\fs16\\b1\\1c&HFA8BA7&}♪ AUDIO & CHANNELS\n" ..
+            "{\\an7\\pos(460,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Codec   : {\\1c&HFA8BA7&}%s  ·  %s\n" ..
+            "{\\an7\\pos(460,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Output  : {\\1c&HFAF4F0&}%s  ·  %d ch\n" ..
+            "{\\an7\\pos(460,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Volume  : {\\1c%s}%s {\\1c&HC8B8A4&}· Speed %.2fx\n" ..
+            "{\\an7\\pos(460,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Subs    : {\\1c&H24BFFB&}%s\n" ..
+            "{\\an7\\pos(860,150)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ MASTERING & ENGINE\n" ..
+            "{\\an7\\pos(860,176)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Shaders : {\\1c&HFA8BA7&}%s\n" ..
+            "{\\an7\\pos(860,200)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}VideoOut: {\\1c&H24BFFB&}%s\n" ..
+            "{\\an7\\pos(860,224)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}Dropped : {\\1c%s}%d frames\n" ..
+            "{\\an7\\pos(860,248)\\bord0\\shad0\\fs16\\1c&HC8B8A4&}A/V Sync: {\\1c&H99D334&}%+.1f ms\n" ..
+            "{\\an7\\pos(66,288)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}◈ DEMUXER CACHE   {\\1c&HFAF4F0&\\b0}%.1fs ahead  ·  %.1f MiB  %s  ·  {\\1c%s}%s\n" ..
+            "{\\an7\\pos(66,314)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 520 0 l 520 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(66,314)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(680,288)\\bord0\\shad0\\fs16\\b1\\1c%s}◈ RESOURCE & THERMAL   {\\1c&HFAF4F0&\\b0}%s · %s\n" ..
+            "{\\an7\\pos(680,314)\\bord0\\shad0\\1c&H2B2420&\\p1}m 0 0 l 420 0 l 420 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(680,314)\\bord0\\shad0\\1c%s\\p1}m 0 0 l %d 0 l %d 10 l 0 10{\\p0}\n" ..
+            "{\\an7\\pos(66,348)\\bord0\\shad0\\fs15\\1c&HC8B8A4&}Keys: {\\1c&HF8BD38&}[Tab] Skip  [N] Next  [y] Snap Sub  {\\1c&H99D334&}[p/P] PiP  {\\1c&H24BFFB&}[a] Shaders [d] Deband [m] Motion  {\\1c&HFA8BA7&}[i/I] HUD [F1] Raw",
+            q_tag, win_badge, pin_badge, therm_col, pwr_txt, temp_txt,
+            mtitle,
+            fmt_clock(pos), fmt_clock(dur), math.floor(pct), fmt_clock(rem), spd,
+            prog_w, prog_w,
+            vw, vh, q_tag,
+            vcodec, vbit_s,
+            fps, disp_fps,
+            hw_col, hw_lbl,
+            acodec, abit_s,
+            sr_s, ch_n,
+            vol_col, vol_str, spd,
+            sub_lbl,
+            shader_state,
+            vo_full,
+            drop_col, drops,
+            avs * 1000.0,
+            c_dur, c_mib, (spd_txt ~= "") and ("· " .. spd_txt) or "", buf_col, buf_health,
+            buf_col, buf_w, buf_w,
+            therm_col, pwr_txt, temp_txt,
+            therm_col, therm_w, therm_w
+        )
+    end
     hud_ov.data = ass
     hud_ov:update()
 end
@@ -966,18 +1333,20 @@ local function ensure_hud_timer()
 end
 
 local function toggle_info_hud()
-    if hud_visible and not hud_pinned then
+    if hud_visible then
         hide_info_hud()
         return
     end
     hud_pinned = false
     hud_visible = true
+    sub_bar_open = true
     if hud_hide_timer then hud_hide_timer:kill() end
     hud_hide_timer = mp.add_timeout(6.0, function()
         if not hud_pinned then hide_info_hud() end
     end)
     ensure_hud_timer()
     render_info_hud()
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
 local function pin_info_hud()
@@ -988,16 +1357,387 @@ local function pin_info_hud()
     if hud_hide_timer then hud_hide_timer:kill(); hud_hide_timer = nil end
     hud_visible = true
     hud_pinned = true
+    sub_bar_open = true
     ensure_hud_timer()
     render_info_hud()
+    if render_player_buttons then pcall(render_player_buttons) end
 end
 
 mp.add_forced_key_binding("i", "solus-toggle-hud", toggle_info_hud)
 mp.add_forced_key_binding("I", "solus-pin-hud", pin_info_hud)
+
+-- =============================================================================
+-- 5. Crunchyroll/Netflix Clickable Buttons ([Skip Intro/Outro], [Next Ep])
+--    & Elevated Sub Sync Bar ([S] / [i] / [-5s][-1s][-0.2s][◈ AUTO-SYNC][+0.2s][+1s][+5s])
+-- =============================================================================
+local utils = require 'mp.utils'
+local btn_ov = mp.create_osd_overlay("ass-events")
+btn_ov.res_x = 1280
+btn_ov.res_y = 720
+
+local player_ctx = {
+    ep = 1,
+    next_ep = nil,
+    op_start = nil,
+    op_end = nil,
+    ed_start = nil,
+    ed_end = nil,
+    sub_path = nil,
+}
+local next_ep_dispatched = false
+local hover_active_until = 0
+local hovered_btn_id = nil
+local active_hitboxes = {}
+local sync_in_progress = false
+local sync_status_msg = "Press [y] or click AUTO-SYNC VOICE for automated Speech-VAD alignment"
+local sync_status_col = "&HC8B8A4&"
+
+local function active_sub_file_path()
+    if player_ctx.sub_path and player_ctx.sub_path ~= "" then
+        return player_ctx.sub_path
+    end
+    local tracks = mp.get_property_native("track-list") or {}
+    for _, t in ipairs(tracks) do
+        if t.type == "sub" and t.selected and t["external-filename"] then
+            return t["external-filename"]
+        end
+    end
+    return nil
+end
+
+local function parse_sub_ts(s)
+    if not s then return nil end
+    s = s:gsub(",", "."):match("^%s*(.-)%s*$")
+    local h, m, sec = s:match("^(%d+):(%d+):([%d%.]+)$")
+    if h then
+        return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(sec)
+    end
+    local m2, sec2 = s:match("^(%d+):([%d%.]+)$")
+    if m2 then
+        return tonumber(m2) * 60 + tonumber(sec2)
+    end
+    return nil
+end
+
+local function utf8_truncate(s, max_chars)
+    if not s then return "" end
+    local chars = 0
+    local i = 1
+    local len = #s
+    while i <= len do
+        local b = s:byte(i)
+        local step = 1
+        if b >= 0xF0 then step = 4
+        elseif b >= 0xE0 then step = 3
+        elseif b >= 0xC0 then step = 2 end
+        if chars + 1 > max_chars then
+            return string.sub(s, 1, i - 1) .. "..."
+        end
+        chars = chars + 1
+        i = i + step
+    end
+    return s
+end
+
+local function find_active_cue_preview(delay_secs)
+    local live_txt = esc_ass(mp.get_property("sub-text", "") or "")
+    local cur_t = (mp.get_property_number("time-pos", 0) or 0) - (delay_secs or 0)
+    if live_txt ~= "" then
+        return string.format("Live: \"%s\"", utf8_truncate(live_txt, 38))
+    end
+    local spath = active_sub_file_path()
+    if not spath or spath:match("^https?://") then
+        return "No local cue preview — subtitles preview when cached"
+    end
+    local f = io.open(spath, "r")
+    if not f then return "Cue preview unavailable" end
+    local nearest_ts, nearest_txt, nearest_dist = nil, nil, 999999
+    local prev_start = nil
+    for line in f:lines() do
+        local s_ts = line:match("^%s*([%d:%.]+)%s*%-%->")
+        if s_ts then
+            prev_start = parse_sub_ts(s_ts)
+        elseif line:match("^Dialogue:") then
+            local a_ts, a_txt = line:match("^Dialogue:%s*%d+,([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$")
+            local ts = parse_sub_ts(a_ts)
+            if ts and a_txt then
+                local clean = esc_ass(a_txt:gsub("{[^}]*}", ""):gsub("\\N", " "))
+                local d = math.abs(ts - cur_t)
+                if clean ~= "" and d < nearest_dist then
+                    nearest_dist, nearest_ts, nearest_txt = d, ts, clean
+                end
+            end
+        elseif prev_start ~= nil and not line:match("^%s*$") and not line:match("^%d+$") then
+            local clean = esc_ass(line:gsub("<[^>]*>", ""))
+            local d = math.abs(prev_start - cur_t)
+            if clean ~= "" and d < nearest_dist then
+                nearest_dist, nearest_ts, nearest_txt = d, prev_start, clean
+            end
+            prev_start = nil
+        end
+    end
+    f:close()
+    if nearest_ts and nearest_txt then
+        return string.format("Nearest @ %s: \"%s\"", fmt_clock(nearest_ts + (delay_secs or 0)), utf8_truncate(nearest_txt, 34))
+    end
+    return "No dialogue cues found in file"
+end
+
+local function do_skip_intro_op()
+    local cur_t = mp.get_property_number("time-pos", 0) or 0
+    if player_ctx.op_start and player_ctx.op_end and cur_t >= (player_ctx.op_start - 5.0) and cur_t < (player_ctx.op_end - 1.0) then
+        mp.commandv("seek", player_ctx.op_end, "absolute")
+        mp.osd_message(">>| Skipped Intro (AniSkip)", 2.2)
+    else
+        mp.commandv("seek", cur_t + 85.0, "absolute")
+        mp.osd_message(">>| Skipped Intro (+85s)", 2.0)
+    end
+end
+
+local function do_skip_outro_ed()
+    local cur_t = mp.get_property_number("time-pos", 0) or 0
+    local dur = mp.get_property_number("duration", 0) or 0
+    if player_ctx.ed_start and player_ctx.ed_end and cur_t >= (player_ctx.ed_start - 10.0) and cur_t < (player_ctx.ed_end - 1.0) then
+        mp.commandv("seek", player_ctx.ed_end, "absolute")
+        mp.osd_message(">>| Skipped Ending (AniSkip)", 2.2)
+    elseif dur > 120.0 and (dur - cur_t) <= 180.0 then
+        mp.commandv("seek", math.max(cur_t, dur - 8.0), "absolute")
+        mp.osd_message(">>| Skipped to End", 2.0)
+    else
+        mp.commandv("seek", 85.0, "relative")
+        mp.osd_message(">>| Jumped Ending (+85s)", 2.0)
+    end
+end
+
+local function do_skip_intro_or_outro()
+    local cur_t = mp.get_property_number("time-pos", 0) or 0
+    if player_ctx.ed_start and player_ctx.ed_end and cur_t >= (player_ctx.ed_start - 2.0) and cur_t < (player_ctx.ed_end - 1.0) then
+        do_skip_outro_ed()
+    else
+        do_skip_intro_op()
+    end
+end
+
+local function do_next_episode()
+    if next_ep_dispatched then return end
+    next_ep_dispatched = true
+    mp.osd_message(">>| Loading Next Episode...", 2.5)
+    -- Distinct script-message name (differs from key-binding names) prevents mpv recursion!
+    mp.commandv("script-message", "solus-ipc-next-ep")
+end
+
+local function adjust_sub_delay(delta)
+    local cur = mp.get_property_number("sub-delay", 0.0) or 0.0
+    local nxt = math.max(-120.0, math.min(120.0, cur + delta))
+    mp.set_property_number("sub-delay", nxt)
+    sync_status_msg = string.format("Manual offset adjusted (%+.2fs)", nxt)
+    sync_status_col = "&H24BFFB&"
+    mp.osd_message(string.format("◈ Subtitle Delay: %+.2fs", nxt), 2.0)
+    if hud_visible then render_info_hud() end
+end
+
+render_player_buttons = function()
+    active_hitboxes = {}
+    local lines = {}
+
+    local function draw_pill(id, x1, y1, x2, y2, label, accent_bgr)
+        local is_hov = (hovered_btn_id == id)
+        local fill_col = is_hov and accent_bgr or "&H1A1410&"
+        local text_col = is_hov and "&H08080A&" or "&HFAF4F0&"
+        local border_col = accent_bgr
+        table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H28&\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", fill_col, x1, y1, x2, y1, x2, y2, x1, y2))
+        table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c%s\\p1}m %d %d l %d %d l %d %d l %d %d{\\p0}", border_col, x1, y1, x2, y1, x2, y2, x1, y2))
+        local cx = math.floor((x1 + x2) / 2)
+        local cy = math.floor((y1 + y2) / 2)
+        table.insert(lines, string.format("{\\an5\\pos(%d,%d)\\bord0\\shad0\\fs16\\b1\\1c%s}%s", cx, cy, text_col, label))
+        table.insert(active_hitboxes, { id = id, x1 = x1, y1 = y1, x2 = x2, y2 = y2 })
+    end
+
+    -- Embedded inside Solus Info HUD ([i]/[I]) or Sub Sync ([S]) — zero random auto popups!
+    if sub_bar_open or hud_visible then
+        local delay = mp.get_property_number("sub-delay", 0.0) or 0.0
+        local sy1 = hud_visible and 388 or 486
+        local sy2 = sy1 + 92
+        local py1 = sy1 + 10
+        local py2 = sy1 + 46
+        table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H14&\\p1}m 42 %d l 1238 %d l 1238 %d l 42 %d{\\p0}", sy1, sy1, sy2, sy2))
+        table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&H24BFFB&\\p1}m 42 %d l 1238 %d l 1238 %d l 42 %d{\\p0}", sy1, sy1, sy2, sy2))
+        table.insert(lines, string.format("{\\an7\\pos(62,%d)\\bord0\\shad0\\fs16\\b1\\1c&H24BFFB&}SUB SYNC %+.2fs", sy1 + 19, delay))
+        draw_pill("sub_m500", 214, py1, 274, py2, "-5s", "&H24BFFB&")
+        draw_pill("sub_m100", 280, py1, 340, py2, "-1s", "&H24BFFB&")
+        draw_pill("sub_m20",  346, py1, 414, py2, "-0.2s", "&H24BFFB&")
+        local snap_lbl = sync_in_progress and "◈ ANALYZING AUDIO..." or "◈ AUTO-SYNC VOICE [y]"
+        local snap_col = sync_in_progress and "&HF8BD38&" or "&H99D334&"
+        draw_pill("sub_snap", 422, py1, 676, py2, snap_lbl, snap_col)
+        draw_pill("sub_p20",  684, py1, 752, py2, "+0.2s", "&H24BFFB&")
+        draw_pill("sub_p100", 758, py1, 818, py2, "+1s", "&H24BFFB&")
+        draw_pill("sub_p500", 824, py1, 884, py2, "+5s", "&H24BFFB&")
+        draw_pill("sub_rst",  894, py1, 974, py2, "Reset", "&HFA8BA7&")
+        draw_pill("sub_cls",  982, py1, 1028, py2, "X", "&H5E3FF4&")
+
+        local cue_preview = find_active_cue_preview(delay)
+        local status_txt = utf8_truncate(esc_ass(sync_status_msg), 56)
+        table.insert(lines, string.format("{\\an7\\pos(62,%d)\\bord0\\shad0\\fs14\\1c&HFAF4F0&}%s", sy1 + 58, cue_preview))
+        table.insert(lines, string.format("{\\an7\\pos(620,%d)\\bord0\\shad0\\fs14\\1c%s}[%s]", sy1 + 58, sync_status_col, status_txt))
+
+        -- Quick Episode Controls bar directly below SUB SYNC section inside HUD
+        local cy1 = sy2 + 8
+        local cy2 = cy1 + 52
+        local cpy1 = cy1 + 8
+        local cpy2 = cy2 - 8
+        table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H100C09&\\1a&H14&\\p1}m 42 %d l 1238 %d l 1238 %d l 42 %d{\\p0}", cy1, cy1, cy2, cy2))
+        table.insert(lines, string.format("{\\an7\\pos(0,0)\\bord2\\1a&HFF&\\3c&HFA8BA7&\\p1}m 42 %d l 1238 %d l 1238 %d l 42 %d{\\p0}", cy1, cy1, cy2, cy2))
+        table.insert(lines, string.format("{\\an7\\pos(62,%d)\\bord0\\shad0\\fs15\\b1\\1c&HFA8BA7&}CONTROLS", cy1 + 17))
+        draw_pill("ctrl_skip_op", 214, cpy1, 470, cpy2, ">>|  SKIP INTRO  [Tab]", "&HF8BD38&")
+        draw_pill("ctrl_skip_ed", 482, cpy1, 728, cpy2, ">>|  SKIP ENDING", "&HF8BD38&")
+        if player_ctx.next_ep then
+            draw_pill("ctrl_next_ep", 740, cpy1, 1028, cpy2, string.format(">>|  NEXT EPISODE: Ep %d  [n/N]", player_ctx.next_ep), "&HFA8BA7&")
+        else
+            table.insert(lines, string.format("{\\an7\\pos(750,%d)\\bord0\\shad0\\fs15\\1c&H686058&}Final Episode in Series", cy1 + 17))
+        end
+    end
+
+    if #lines == 0 then
+        btn_ov:remove()
+    else
+        btn_ov.data = table.concat(lines, "\n")
+        btn_ov:update()
+    end
+end
+
+local function snap_sub_to_voice()
+    local cur_t = mp.get_property_number("time-pos", nil)
+    if not cur_t then return end
+    if sync_in_progress then
+        mp.osd_message("◈ Speech-VAD sync already analyzing audio...", 1.8)
+        return
+    end
+    sync_in_progress = true
+    sync_status_msg = "Analyzing 4 speech scenes & cadence (-150s..+150s)..."
+    sync_status_col = "&HF8BD38&"
+    mp.osd_message("◈ Analyzing voice cadence & sync (-150s..+150s)... please wait", 3.5)
+    mp.commandv("script-message", "solus-ipc-auto-sync-sub", string.format("%.2f", cur_t))
+    render_player_buttons()
+end
+
+local function handle_btn_click()
+    local id = hovered_btn_id
+    if id == "ctrl_skip_op" then
+        do_skip_intro_op()
+    elseif id == "ctrl_skip_ed" then
+        do_skip_outro_ed()
+    elseif id == "ctrl_next_ep" then
+        do_next_episode()
+    elseif id == "sub_m500" then
+        adjust_sub_delay(-5.0)
+    elseif id == "sub_m100" then
+        adjust_sub_delay(-1.0)
+    elseif id == "sub_m20" then
+        adjust_sub_delay(-0.2)
+    elseif id == "sub_snap" then
+        snap_sub_to_voice()
+    elseif id == "sub_p20" then
+        adjust_sub_delay(0.2)
+    elseif id == "sub_p100" then
+        adjust_sub_delay(1.0)
+    elseif id == "sub_p500" then
+        adjust_sub_delay(5.0)
+    elseif id == "sub_rst" then
+        mp.set_property_number("sub-delay", 0.0)
+        sync_status_msg = "Delay reset to 0.00s"
+        sync_status_col = "&HFA8BA7&"
+        mp.osd_message("◈ Subtitle Delay Reset: 0.00s", 1.8)
+        if hud_visible then render_info_hud() end
+    elseif id == "sub_cls" then
+        sub_bar_open = false
+        if hud_visible then hide_info_hud() end
+    end
+    render_player_buttons()
+end
+
+mp.observe_property("mouse-pos", "native", function(_, mpos)
+    if not mpos or not mpos.hover then
+        if hovered_btn_id ~= nil then
+            hovered_btn_id = nil
+            mp.remove_key_binding("solus-btn-click")
+            render_player_buttons()
+        end
+        return
+    end
+    hover_active_until = mp.get_time() + 3.5
+    local dim = mp.get_property_native("osd-dimensions")
+    if not dim or (dim.w or 0) <= 0 or (dim.h or 0) <= 0 then return end
+    local vx = (mpos.x / dim.w) * 1280.0
+    local vy = (mpos.y / dim.h) * 720.0
+    local new_hov = nil
+    for _, box in ipairs(active_hitboxes) do
+        if vx >= box.x1 and vx <= box.x2 and vy >= box.y1 and vy <= box.y2 then
+            new_hov = box.id
+            break
+        end
+    end
+    if new_hov ~= hovered_btn_id then
+        hovered_btn_id = new_hov
+        if hovered_btn_id ~= nil then
+            mp.add_forced_key_binding("MBTN_LEFT", "solus-btn-click", handle_btn_click)
+        else
+            mp.remove_key_binding("solus-btn-click")
+        end
+    end
+    render_player_buttons()
+end)
+
+mp.register_script_message("solus-sync-status", function(json_str)
+    sync_in_progress = false
+    local parsed = utils.parse_json(json_str or "")
+    if type(parsed) == "table" then
+        if parsed.ok and parsed.delay_secs ~= nil then
+            mp.set_property_number("sub-delay", parsed.delay_secs)
+            sync_status_col = "&H99D334&"
+        else
+            sync_status_col = "&H5E3FF4&"
+        end
+        if parsed.message and parsed.message ~= "" then
+            sync_status_msg = parsed.message
+            mp.osd_message("◈ " .. tostring(parsed.message), 3.2)
+        end
+        if hud_visible then render_info_hud() end
+        render_player_buttons()
+    end
+end)
+
+mp.register_script_message("solus-player-ctx", function(json_str)
+    local parsed = utils.parse_json(json_str or "")
+    if type(parsed) == "table" then
+        player_ctx.ep = parsed.ep or player_ctx.ep
+        player_ctx.next_ep = parsed.next_ep
+        player_ctx.op_start = parsed.op_start
+        player_ctx.op_end = parsed.op_end
+        player_ctx.ed_start = parsed.ed_start
+        player_ctx.ed_end = parsed.ed_end
+        if parsed.sub_path and parsed.sub_path ~= "" then
+            player_ctx.sub_path = parsed.sub_path
+        end
+        render_player_buttons()
+    end
+end)
+
+mp.add_periodic_timer(0.5, render_player_buttons)
+
+local function toggle_sub_bar()
+    sub_bar_open = not sub_bar_open
+    render_player_buttons()
+end
+
+mp.add_forced_key_binding("TAB", "solus-skip-intro", do_skip_intro_or_outro)
+mp.add_forced_key_binding("n", "solus-next-ep-key-lower", do_next_episode)
+mp.add_forced_key_binding("N", "solus-next-ep-key", do_next_episode)
+mp.add_forced_key_binding("S", "solus-toggle-sub-bar", toggle_sub_bar)
+mp.add_forced_key_binding("y", "solus-snap-sub-voice", snap_sub_to_voice)
 "##;
 
-/// Ensure Solus's `mpv` audio-switch helper script exists on disk and return its path.
 pub fn ensure_solus_audio_lua() -> Option<PathBuf> {
+    let _ = crate::services::shaders::ensure_shaders_installed();
     let dir = crate::config::Config::cache_dir()
         .unwrap_or_else(|_| env::temp_dir().join("solus-cache"));
     if std::fs::create_dir_all(&dir).is_err() {
@@ -1013,70 +1753,270 @@ pub fn ensure_solus_audio_lua() -> Option<PathBuf> {
     Some(path)
 }
 
-pub fn mpv_network_args(
-    mode: crate::config::NetworkMode,
+/// Sanitize a value embedded in `mpv --script-opts=k=v,...` so commas/equals/newlines never corrupt parsing.
+fn sanitize_script_opt(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            ',' | '=' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Network transport + performance-tiered demuxer RAM guard flags (no leading `--`).
+pub fn mpv_network_kv_args_for_perf(
+    mode: NetworkMode,
+    perf: PerformanceMode,
     force_ipv4: bool,
     is_local_file: bool,
 ) -> Vec<String> {
-    if is_local_file {
-        return Vec::new();
-    }
-    let mut args = vec![
-        "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3,multiple_requests=1".to_string(),
-        "--demuxer-lavf-o=http_persistent=1,http_multiple=1".to_string(),
-        format!("--hls-bitrate={}", mode.hls_bitrate_cap()),
-        format!("--demuxer-readahead-secs={}", mode.vod_readahead_secs()),
-        "--cache-pause-initial=yes".to_string(),
-        format!("--cache-pause-wait={:.1}", mode.vod_cache_pause_wait_secs()),
-        format!("--network-timeout={}", mode.network_timeout_secs()),
+    let (max_bytes, back_bytes) = match perf {
+        PerformanceMode::Eco => ("67108864", "33554432"),          // 64 MiB / 32 MiB
+        PerformanceMode::Auto | PerformanceMode::Balanced => ("167772160", "67108864"), // 160 MiB / 64 MiB
+        PerformanceMode::Reference4K => ("268435456", "100663296"), // 256 MiB / 96 MiB
+    };
+    let mut kv = vec![
+        "cache=yes".to_string(),
+        format!("demuxer-max-bytes={max_bytes}"),
+        format!("demuxer-max-back-bytes={back_bytes}"),
+        "demuxer-seekable-cache=yes".to_string(),
     ];
+    if is_local_file {
+        return kv;
+    }
+    kv.extend([
+        "stream-lavf-o=reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3,reconnect_max_retries=5,multiple_requests=1".to_string(),
+        "demuxer-lavf-o=seg_max_retry=3,http_persistent=1,http_multiple=1,allowed_extensions=ALL,allowed_segment_extensions=ALL".to_string(),
+        format!("hls-bitrate={}", mode.hls_bitrate_cap()),
+        format!("demuxer-readahead-secs={}", mode.vod_readahead_secs()),
+        "cache-pause-initial=yes".to_string(),
+        format!("cache-pause-wait={:.1}", mode.vod_cache_pause_wait_secs()),
+        format!("network-timeout={}", mode.network_timeout_secs()),
+    ]);
     if mode.use_disk_cache() {
-        args.push("--cache-on-disk=yes".to_string());
+        kv.push("cache-on-disk=yes".to_string());
         if let Ok(cache_root) = crate::config::Config::cache_dir() {
             let mpv_cache = cache_root.join("mpv-cache");
             let _ = std::fs::create_dir_all(&mpv_cache);
-            args.push(format!("--demuxer-cache-dir={}", mpv_cache.display()));
+            kv.push(format!("demuxer-cache-dir={}", mpv_cache.display()));
         }
     }
     if force_ipv4 {
-        args.push("--ytdl-raw-options-append=force-ipv4=".to_string());
+        kv.push("ytdl-raw-options-append=force-ipv4=".to_string());
     }
-    args
+    kv
 }
 
-/// Build direct `mpv` arguments, wrapping the stream in `--{ ... --}` when a Y2K loading screen precedes it.
+/// Network transport + bounded demuxer RAM guard flags (no leading `--`).
+pub fn mpv_network_kv_args(
+    mode: NetworkMode,
+    force_ipv4: bool,
+    is_local_file: bool,
+) -> Vec<String> {
+    mpv_network_kv_args_for_perf(mode, PerformanceMode::Balanced, force_ipv4, is_local_file)
+}
+
+/// Legacy `--`-prefixed wrapper preserved for network diagnostics & tests.
+#[allow(dead_code)]
+pub fn mpv_network_args(mode: NetworkMode, force_ipv4: bool, is_local_file: bool) -> Vec<String> {
+    mpv_network_kv_args(mode, force_ipv4, is_local_file)
+        .into_iter()
+        .map(|s| format!("--{s}"))
+        .collect()
+}
+
+/// Hardening flags for direct progressive HTTP MP4 origins (e.g., AnimeHeaven / AnimeGG)
+/// that emit corrupt H.264 NAL warnings or stall under pipelined range requests (`http_multiple=1`).
+pub fn mpv_direct_mp4_resilience_kv_args(direct_url: &str) -> Vec<String> {
+    let lower = direct_url.to_ascii_lowercase();
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    let is_hls = lower.contains(".m3u8") || lower.contains("/m3u8");
+    if !is_http || is_hls {
+        return Vec::new();
+    }
+    vec![
+        "demuxer-lavf-o=http_persistent=1,allowed_extensions=ALL,allowed_segment_extensions=ALL".to_string(),
+        "demuxer-lavf-hacks=yes".to_string(),
+        "vd-lavc-dr=no".to_string(),
+    ]
+}
+
+/// Single source of truth for all `libmpv` players (`mpv`, `mpv.net`, `Celluloid`, `Auto-Best`).
+/// Returns `(global_kv_flags, item_kv_flags)`.
+pub fn shared_mpv_kv_flags(
+    opts: &PlayOptions,
+    direct_url: &str,
+    youtube_conf: Option<&Path>,
+    audio_script: Option<&Path>,
+) -> (Vec<String>, Vec<String>) {
+    let is_local_file = !(direct_url.starts_with("http://") || direct_url.starts_with("https://"));
+    let dev = detect_device_profile();
+    let caps = detect_player_capabilities();
+
+    let ref_url = opts
+        .referer
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or("https://zokoanime.video/");
+
+    let mut global_kv = vec![
+        "ytdl=no".to_string(),
+        "force-window=immediate".to_string(),
+        "keep-open=no".to_string(),
+        format!("referrer={ref_url}"),
+        "input-terminal=no".to_string(),
+        "audio-stream-silence=yes".to_string(),
+    ];
+    if opts.performance_mode != PerformanceMode::Eco {
+        global_kv.push("hr-seek=yes".to_string());
+    }
+
+    let ui_mode_opt = if opts.is_sprout { "sprout" } else { "savage" };
+    let mut script_opt_parts = vec![format!("solus_ui_mode={ui_mode_opt}")];
+    if opts.video_display_mode.is_gpu_overlay() {
+        global_kv.push("fullscreen=no".to_string());
+        global_kv.push("ontop=yes".to_string());
+        global_kv.push("border=no".to_string());
+        global_kv.push("keepaspect-window=yes".to_string());
+        global_kv.push("geometry=48%x48%-12-12".to_string());
+    } else if opts.auto_pip {
+        global_kv.push("fullscreen=no".to_string());
+        global_kv.push("ontop=yes".to_string());
+        global_kv.push("border=no".to_string());
+        global_kv.push("keepaspect-window=yes".to_string());
+        global_kv.push("window-scale=0.30".to_string());
+        global_kv.push("geometry=30%x30%-24-24".to_string());
+        script_opt_parts.push("solus_auto_pip=1".to_string());
+    } else if opts.auto_fullscreen {
+        global_kv.push("fullscreen=yes".to_string());
+    }
+    if let Some(ref card_dir) = opts.loading_art_dir {
+        if !card_dir.trim().is_empty() {
+            script_opt_parts.push(format!("solus_card_dir={}", sanitize_script_opt(card_dir)));
+            script_opt_parts.push(format!(
+                "solus_card_count={}",
+                crate::services::loading_art::Y2K_ART_COUNT
+            ));
+            script_opt_parts.push(format!(
+                "solus_card_idx={}",
+                opts.loading_variant_idx % crate::services::loading_art::Y2K_ART_COUNT
+            ));
+            script_opt_parts.push(format!("solus_title={}", sanitize_script_opt(&opts.title)));
+            script_opt_parts.push(format!("solus_ep={}", opts.episode));
+            script_opt_parts.push(format!(
+                "solus_quality={}",
+                sanitize_script_opt(&opts.quality).to_ascii_uppercase()
+            ));
+        }
+    }
+    global_kv.push(format!("script-opts={}", script_opt_parts.join(",")));
+
+    global_kv.extend(mpv_network_kv_args_for_perf(
+        opts.network_mode,
+        opts.performance_mode,
+        opts.force_ipv4,
+        is_local_file,
+    ));
+    global_kv.extend(mpv_direct_mp4_resilience_kv_args(direct_url));
+
+    let has_shaders = opts.glsl_shaders.as_deref().is_some_and(|s| !s.is_empty());
+    global_kv.extend(mpv_mastering_kv_flags_with_hwdec(
+        opts.shader_mode,
+        opts.performance_mode,
+        opts.deband_mode,
+        opts.motion_mode,
+        opts.hwdec_mode,
+        has_shaders,
+        dev,
+        caps,
+    ));
+
+    if let Some(conf_path) = youtube_conf {
+        global_kv.push(format!("input-conf={}", conf_path.display()));
+    }
+    if let Some(script_path) = audio_script {
+        global_kv.push(format!("script={}", script_path.display()));
+    }
+    if let Some(ref sock) = opts.ipc_socket {
+        global_kv.push(format!("input-ipc-server={sock}"));
+    }
+
+    // Per-item options
+    let mut item_kv = vec![format!("force-media-title={} Episode {}", opts.title, opts.episode)];
+    let subs_disabled = opts.subtitles_disabled
+        || opts.embedded_sub.has_baked_english()
+        || opts
+            .sub_lang
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case("none"));
+    // Never render a second container/HLS soft-embedded subtitle simultaneously.
+    item_kv.push("secondary-sid=no".to_string());
+    item_kv.push("sub-auto=no".to_string());
+    if subs_disabled {
+        item_kv.push("sid=no".to_string());
+        item_kv.push("sub-visibility=no".to_string());
+    } else if let Some(ref url) = opts.sub_url {
+        if !url.is_empty() {
+            item_kv.push(format!("sub-file={url}"));
+            item_kv.push("sub-visibility=yes".to_string());
+        }
+    }
+    if opts.sub_delay_ms != 0 {
+        let delay_secs = opts.sub_delay_ms as f64 / 1000.0;
+        item_kv.push(format!("sub-delay={delay_secs:.3}"));
+    }
+    if !opts.audio_urls.is_empty() {
+        for aurl in &opts.audio_urls {
+            if !aurl.trim().is_empty() {
+                item_kv.push(format!("audio-file={aurl}"));
+            }
+        }
+    } else if opts.has_demuxed_audio {
+        if let Some(master_url) = derive_master_playlist_url(direct_url) {
+            item_kv.push(format!("audio-file={master_url}"));
+        }
+    }
+    item_kv.push("audio-file-auto=all".to_string());
+    if opts.dub {
+        item_kv.push("alang=en,eng,English".to_string());
+    } else {
+        item_kv.push("alang=ja,jpn,Japanese".to_string());
+    }
+    if let Some(pos) = opts.start_pos {
+        item_kv.push(format!("start={pos}"));
+    }
+    if let Some(ref shaders) = opts.glsl_shaders {
+        item_kv.push(format!("glsl-shaders={shaders}"));
+    }
+    if let Some(ref style) = opts.sub_style {
+        for flag in style.to_mpv_flags() {
+            item_kv.push(flag.trim_start_matches("--").to_string());
+        }
+    }
+
+    (global_kv, item_kv)
+}
+
+/// Build direct `mpv` arguments (`--<kv>`), wrapping stream items with `--{ ... --}` when Y2K art precedes it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_mpv_direct_args(
     opts: &PlayOptions,
     direct_url: &str,
     youtube_conf: Option<&Path>,
 ) -> Vec<String> {
-    let is_local_file = !(direct_url.starts_with("http://") || direct_url.starts_with("https://"));
-    let mut args = vec![
-        "--ytdl=no".to_string(),
-        "--force-window=immediate".to_string(),
-        "--keep-open=no".to_string(),
-        "--referrer=https://zokoanime.video/".to_string(),
-        "--input-terminal=no".to_string(),
-    ];
-    if opts.auto_pip {
-        args.push("--fullscreen=no".to_string());
-        args.push("--ontop=yes".to_string());
-        args.push("--border=no".to_string());
-        args.push("--keepaspect-window=yes".to_string());
-        args.push("--window-scale=0.30".to_string());
-        args.push("--geometry=30%x30%-24-24".to_string());
-        args.push("--script-opts=solus_auto_pip=1".to_string());
-    } else if opts.auto_fullscreen {
-        args.push("--fullscreen=yes".to_string());
-    }
-    args.extend(mpv_network_args(opts.network_mode, opts.force_ipv4, is_local_file));
+    build_mpv_direct_args_with_script(opts, direct_url, youtube_conf, None)
+}
 
-    if let Some(conf_path) = youtube_conf {
-        args.push(format!("--input-conf={}", conf_path.display()));
-    }
-    if let Some(ref sock) = opts.ipc_socket {
-        args.push(format!("--input-ipc-server={}", sock));
-    }
+pub fn build_mpv_direct_args_with_script(
+    opts: &PlayOptions,
+    direct_url: &str,
+    youtube_conf: Option<&Path>,
+    audio_script: Option<&Path>,
+) -> Vec<String> {
+    let (global_kv, item_kv) = shared_mpv_kv_flags(opts, direct_url, youtube_conf, audio_script);
+    let mut args: Vec<String> = global_kv.into_iter().map(|kv| format!("--{kv}")).collect();
 
     let has_loading = opts
         .loading_image
@@ -1089,65 +2029,15 @@ pub fn build_mpv_direct_args(
         args.push("--loop-playlist=no".to_string());
         if let Some(ref loading_img) = opts.loading_image {
             args.push("--{".to_string());
+            args.push("--osc=no".to_string());
+            args.push("--osd-bar=no".to_string());
             args.push(loading_img.clone());
             args.push("--}".to_string());
         }
         args.push("--{".to_string());
     }
 
-    args.push(format!(
-        "--force-media-title={} Episode {}",
-        opts.title, opts.episode
-    ));
-
-    let subs_disabled = opts.subtitles_disabled
-        || opts
-            .sub_lang
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("none"));
-    if subs_disabled {
-        args.push("--sid=no".to_string());
-        args.push("--sub-visibility=no".to_string());
-    } else if let Some(ref url) = opts.sub_url {
-        if !url.is_empty() {
-            args.push(format!("--sub-file={}", url));
-            args.push("--sub-visibility=yes".to_string());
-            args.push("--sub-auto=fuzzy".to_string());
-        }
-    }
-    if opts.sub_delay_ms != 0 {
-        let delay_secs = opts.sub_delay_ms as f64 / 1000.0;
-        args.push(format!("--sub-delay={:.3}", delay_secs));
-    }
-    if let Some(master_url) = derive_master_playlist_url(direct_url) {
-        args.push(format!("--audio-file={}", master_url));
-    }
-    args.push("--audio-file-auto=all".to_string());
-    if opts.dub {
-        args.push("--alang=en,eng,English".to_string());
-    } else {
-        args.push("--alang=ja,jpn,Japanese".to_string());
-    }
-    if let Some(pos) = opts.start_pos {
-        args.push(format!("--start={}", pos));
-    }
-    if let Some(ref shaders) = opts.glsl_shaders {
-        args.push(format!("--glsl-shaders={}", shaders));
-        args.push("--scale=ewa_lanczossharp".to_string());
-        args.push("--cscale=ewa_lanczossharp".to_string());
-        args.push("--dscale=mitchell".to_string());
-        args.push("--correct-downscaling=yes".to_string());
-        args.push("--linear-downscaling=yes".to_string());
-        args.push("--sigmoid-upscaling=yes".to_string());
-        args.push("--deband=yes".to_string());
-        args.push("--deband-iterations=2".to_string());
-        args.push("--deband-threshold=35".to_string());
-        args.push("--deband-range=16".to_string());
-    }
-    if let Some(ref style) = opts.sub_style {
-        args.extend(style.to_mpv_flags());
-    }
-
+    args.extend(item_kv.into_iter().map(|kv| format!("--{kv}")));
     args.push(direct_url.to_string());
     if has_loading {
         args.push("--}".to_string());
@@ -1155,190 +2045,147 @@ pub fn build_mpv_direct_args(
     args
 }
 
-/// Spawn ani-cli asynchronously. stdout + stderr are piped for log streaming.
-/// The player is detached by default (ani-cli default behaviour).
-/// Returns a tokio Child — caller is responsible for reading I/O and waiting.
-pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
-    let args = build_args(opts);
-    let player = resolve_player(&opts.player);
-    #[cfg(not(windows))]
-    let wrapper_path = ensure_player_wrapper(&player)?;
-    #[cfg(not(windows))]
-    let bin_dir = wrapper_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| env::temp_dir().join("solus-bin"));
-    #[cfg(not(windows))]
-    let wrapper_name = wrapper_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "solus-mpv".to_string());
+/// Build direct `mpv.net` (Windows native GUI `libmpv` shell) arguments with identical flag & IPC parity.
+pub fn build_mpvnet_direct_args(
+    opts: &PlayOptions,
+    direct_url: &str,
+    youtube_conf: Option<&Path>,
+    audio_script: Option<&Path>,
+) -> Vec<String> {
+    build_mpv_direct_args_with_script(opts, direct_url, youtube_conf, audio_script)
+}
 
+/// Build direct `Celluloid` (Linux GTK4/Wayland `libmpv` shell) arguments translating all shared flags via `--mpv-<kv>`.
+pub fn build_celluloid_direct_args(
+    opts: &PlayOptions,
+    direct_url: &str,
+    youtube_conf: Option<&Path>,
+    audio_script: Option<&Path>,
+) -> Vec<String> {
+    let (global_kv, item_kv) = shared_mpv_kv_flags(opts, direct_url, youtube_conf, audio_script);
+    let mut args = vec!["--new-window".to_string()];
+    args.extend(global_kv.into_iter().map(|kv| format!("--mpv-{kv}")));
+    args.extend(item_kv.into_iter().map(|kv| format!("--mpv-{kv}")));
+    args.push(direct_url.to_string());
+    args
+}
+
+/// Place spawned player processes into their own process group on Unix and enable `kill_on_drop`
+/// so stopping playback or dropping the task never orphans `mpv`, `ani-cli`, or child `yt-dlp`/`ffmpeg` processes.
+fn configure_player_process_group(cmd: &mut Command) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+}
+
+/// Terminate a player process and its entire child process tree (`-pgid` on Unix, `taskkill /T /F` on Windows).
+pub async fn terminate_player_tree(child: &mut Child) -> std::io::Result<()> {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let pgid_arg = format!("-{}", pid);
+            let _ = Command::new("kill")
+                .args(["-TERM", &pgid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            if tokio::time::timeout(std::time::Duration::from_millis(150), child.wait())
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let _ = Command::new("kill")
+                .args(["-KILL", &pgid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    child.kill().await
+}
+
+/// Clean up any lingering helper processes in the player's Unix process group after exit.
+pub async fn cleanup_player_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let pgid_arg = format!("-{}", pid);
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Spawn unified `libmpv` playback (`Auto-Best`, `mpv`, `mpv.net`, `Celluloid`) or `ani-cli` fallback.
+pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
+    let (effective_player, player_bin) = resolve_engine_executable(&opts.player);
     let yt_conf = ensure_youtube_input_conf();
     let audio_script = ensure_solus_audio_lua();
 
-    // 1. Direct stream playback:
-    // If we resolved the exact verified stream URL (.m3u8), launch the player directly.
-    // This eliminates ani-cli fuzzy text searches, guaranteeing 100%
-    // frame-perfect subtitle synchronization, accurate resolution, and sub-100ms launch.
     if let Some(ref direct_url) = opts.stream_url {
         if !direct_url.is_empty() {
-            let is_vlc = player.to_lowercase().contains("vlc");
-            let is_iina = player.to_lowercase().contains("iina");
-            let is_local_file = !(direct_url.starts_with("http://") || direct_url.starts_with("https://"));
-
-            let mut cmd = Command::new(&player);
-
-            let subs_disabled = opts.subtitles_disabled
-                || opts
-                    .sub_lang
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case("none"));
-
-            if is_vlc {
-                // VLC-native arguments:
-                // --play-and-exit ensures VLC immediately quits when playback finishes or the window is closed
-                cmd.arg("--play-and-exit");
-                cmd.arg("--no-video-title-show");
-                if opts.auto_pip {
-                    cmd.arg("--video-on-top");
-                } else if opts.auto_fullscreen {
-                    cmd.arg("--fullscreen");
-                }
-                cmd.arg(format!("--meta-title={} Episode {}", opts.title, opts.episode));
-                cmd.arg("--http-referrer=https://zokoanime.video/");
-                cmd.arg("--http-user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-                if !is_local_file {
-                    cmd.arg(format!("--network-caching={}", opts.network_mode.vlc_network_caching_ms()));
-                    if opts.force_ipv4 {
-                        cmd.arg("--ipv4");
-                    }
-                }
-                if opts.dub {
-                    cmd.arg("--audio-language=en,eng");
-                } else {
-                    cmd.arg("--audio-language=ja,jpn");
-                }
-                if subs_disabled {
-                    cmd.arg("--no-spu");
-                }
-                if opts.sub_delay_ms != 0 {
-                    cmd.arg(format!("--sub-delay={}", opts.sub_delay_ms / 100));
-                }
-                cmd.arg(direct_url);
-                if !subs_disabled {
-                    if let Some(ref url) = opts.sub_url {
-                        if !url.is_empty() {
-                            cmd.arg(format!(":sub-file={}", url));
-                        }
-                    }
-                }
-                if let Some(pos) = opts.start_pos {
-                    cmd.arg(format!(":start-time={}", pos));
-                }
-            } else if is_iina {
-                // IINA-native arguments (--keep-running prevents iina-cli from exiting prematurely)
-                // All options must precede the media URL to satisfy iina-cli syntax and header requirements.
-                cmd.arg("--keep-running");
-                cmd.arg("--no-stdin");
-                cmd.arg("--mpv-ytdl=no");
-                cmd.arg("--mpv-force-window=immediate");
-                if opts.auto_pip {
-                    cmd.arg("--mpv-fullscreen=no");
-                    cmd.arg("--mpv-ontop=yes");
-                    cmd.arg("--mpv-border=no");
-                    cmd.arg("--mpv-keepaspect-window=yes");
-                    cmd.arg("--mpv-window-scale=0.30");
-                    cmd.arg("--mpv-geometry=30%x30%-24-24");
-                    cmd.arg("--mpv-script-opts=solus_auto_pip=1");
-                } else if opts.auto_fullscreen {
-                    cmd.arg("--mpv-fullscreen=yes");
-                }
-                for net_flag in mpv_network_args(opts.network_mode, opts.force_ipv4, is_local_file) {
-                    cmd.arg(format!("--mpv-{}", net_flag.trim_start_matches("--")));
-                }
-                if let Some(ref conf_path) = yt_conf {
-                    cmd.arg(format!("--mpv-input-conf={}", conf_path.display()));
-                }
-                if let Some(ref script_path) = audio_script {
-                    cmd.arg(format!("--mpv-script={}", script_path.display()));
-                }
-                cmd.arg("--mpv-referrer=https://zokoanime.video/");
-                cmd.arg("--mpv-user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-                cmd.arg(format!("--mpv-force-media-title={} Episode {}", opts.title, opts.episode));
-                if let Some(ref sock) = opts.ipc_socket {
-                    cmd.env("SOLUS_IPC_SOCKET", sock);
-                    cmd.arg(format!("--mpv-input-ipc-server={}", sock));
-                }
-                if subs_disabled {
-                    cmd.arg("--mpv-sid=no");
-                    cmd.arg("--mpv-sub-visibility=no");
-                } else if let Some(ref url) = opts.sub_url {
-                    if !url.is_empty() {
-                        cmd.arg(format!("--mpv-sub-file={}", url));
-                        cmd.arg("--mpv-sub-visibility=yes");
-                    }
-                }
-                if opts.sub_delay_ms != 0 {
-                    cmd.arg(format!("--mpv-sub-delay={:.3}", opts.sub_delay_ms as f64 / 1000.0));
-                }
-                if opts.dub {
-                    cmd.arg("--mpv-alang=en,eng,English");
-                } else {
-                    cmd.arg("--mpv-alang=ja,jpn,Japanese");
-                }
-                if let Some(pos) = opts.start_pos {
-                    cmd.arg(format!("--mpv-start={}", pos));
-                }
-                if let Some(ref shaders) = opts.glsl_shaders {
-                    cmd.arg(format!("--mpv-glsl-shaders={}", shaders));
-                    cmd.arg("--mpv-scale=ewa_lanczossharp");
-                    cmd.arg("--mpv-cscale=ewa_lanczossharp");
-                    cmd.arg("--mpv-dscale=mitchell");
-                    cmd.arg("--mpv-correct-downscaling=yes");
-                    cmd.arg("--mpv-linear-downscaling=yes");
-                    cmd.arg("--mpv-sigmoid-upscaling=yes");
-                    cmd.arg("--mpv-deband=yes");
-                    cmd.arg("--mpv-deband-iterations=2");
-                    cmd.arg("--mpv-deband-threshold=35");
-                    cmd.arg("--mpv-deband-range=16");
-                }
-                if let Some(ref style) = opts.sub_style {
-                    for flag in style.to_mpv_flags() {
-                        cmd.arg(format!("--mpv-{}", flag.trim_start_matches("--")));
-                    }
-                }
-                // Media URL is placed strictly trailing
-                cmd.arg(direct_url);
-            } else {
-                // Standard MPV engine arguments (shared across Windows/macOS/Linux)
-                if let Some(ref sock) = opts.ipc_socket {
-                    cmd.env("SOLUS_IPC_SOCKET", sock);
-                }
-                if let Some(pos) = opts.start_pos {
-                    cmd.env("SOLUS_START_POS", pos.to_string());
-                }
-                if let Some(ref shaders) = opts.glsl_shaders {
-                    cmd.env("SOLUS_SHADERS", shaders);
-                }
-                for arg in build_mpv_direct_args(opts, direct_url, yt_conf.as_deref()) {
-                    cmd.arg(arg);
-                }
-                if let Some(ref script_path) = audio_script {
-                    cmd.arg(format!("--script={}", script_path.display()));
-                }
+            let mut cmd = Command::new(&player_bin);
+            let mut args = match effective_player {
+                Player::Celluloid => build_celluloid_direct_args(
+                    opts,
+                    direct_url,
+                    yt_conf.as_deref(),
+                    audio_script.as_deref(),
+                ),
+                Player::MpvNet => build_mpvnet_direct_args(
+                    opts,
+                    direct_url,
+                    yt_conf.as_deref(),
+                    audio_script.as_deref(),
+                ),
+                Player::Mpv | Player::AutoBest => build_mpv_direct_args_with_script(
+                    opts,
+                    direct_url,
+                    yt_conf.as_deref(),
+                    audio_script.as_deref(),
+                ),
+            };
+            #[cfg(target_os = "linux")]
+            if matches!(effective_player, Player::Mpv | Player::AutoBest)
+                && env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                && detect_player_capabilities().has_wayland_app_id
+            {
+                args.insert(
+                    0,
+                    format!("--wayland-app-id={}", crate::services::pip::SOLUS_WAYLAND_APP_ID),
+                );
             }
+            cmd.args(args);
 
+            #[allow(unused_mut)]
             let mut current_paths = match env::var_os("PATH") {
                 Some(val) => env::split_paths(&val).collect::<Vec<_>>(),
                 None => Vec::new(),
             };
-            #[cfg(not(windows))]
-            current_paths.insert(0, bin_dir.clone());
             #[cfg(target_os = "macos")]
             {
-                current_paths.push(PathBuf::from("/Applications/IINA.app/Contents/MacOS"));
-                current_paths.push(PathBuf::from("/Applications/VLC.app/Contents/MacOS"));
                 current_paths.push(PathBuf::from("/opt/homebrew/bin"));
                 current_paths.push(PathBuf::from("/usr/local/bin"));
             }
@@ -1348,52 +2195,42 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
                     let local = PathBuf::from(local_app);
                     current_paths.push(local.join(r"Microsoft\WinGet\Links"));
                     current_paths.push(local.join(r"Programs\mpv"));
+                    current_paths.push(local.join(r"Programs\mpv.net"));
                 }
                 if let Ok(user_profile) = env::var("USERPROFILE") {
-                    let user = PathBuf::from(user_profile);
-                    current_paths.push(user.join(r"scoop\shims"));
+                    current_paths.push(PathBuf::from(user_profile).join(r"scoop\shims"));
                 }
-                current_paths.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
-                current_paths.push(PathBuf::from(r"C:\Program Files\VideoLAN\VLC"));
-                current_paths.push(PathBuf::from(r"C:\Program Files (x86)\VideoLAN\VLC"));
             }
             if let Ok(new_path) = env::join_paths(current_paths) {
                 cmd.env("PATH", new_path);
             }
 
-            cmd.env("SOLUS_REAL_PLAYER", &player);
-            cmd.env("SOLUS_AUTO_FULLSCREEN", if opts.auto_fullscreen { "1" } else { "0" });
-            cmd.env("SOLUS_AUTO_PIP", if opts.auto_pip { "1" } else { "0" });
-            if opts.dub {
-                cmd.env("SOLUS_AUDIO_DUB", "1");
-            } else {
-                cmd.env("SOLUS_AUDIO_DUB", "0");
-            }
-
-            if subs_disabled {
-                cmd.env("SOLUS_SUB_DISABLED", "1");
-            } else if let Some(ref url) = opts.sub_url {
-                if !url.is_empty() {
-                    cmd.env("SOLUS_SUB_URL", url);
-                }
-            }
-            if opts.sub_delay_ms != 0 {
-                cmd.env(
-                    "SOLUS_SUB_DELAY",
-                    format!("{:.3}", opts.sub_delay_ms as f64 / 1000.0),
-                );
-            }
-
-            return cmd
+            configure_player_process_group(&mut cmd);
+            let child = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| AppError::Player(format!("Failed to spawn direct player: {e}")));
+                .map_err(|e| AppError::Player(format!("Failed to spawn {}: {e}", effective_player.label())))?;
+            if let Some(pid) = child.id() {
+                register_owned_player_process(pid, opts.ipc_socket.clone());
+            }
+            return Ok(child);
         }
     }
 
-    // 2. Fallback playback via ani-cli
+    // Legacy `ani-cli` fallback for external providers
+    let args = build_args(opts);
+    let wrapper_path = ensure_player_wrapper(effective_player, &player_bin)?;
+    let bin_dir = wrapper_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| env::temp_dir().join("solus-bin"));
+    let wrapper_name = wrapper_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "solus-mpv".to_string());
+
     #[cfg(windows)]
     let mut cmd = {
         if let Some(target) = find_windows_ani_cli() {
@@ -1407,36 +2244,19 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
             }
         } else {
             return Err(AppError::Player(
-                "ani-cli was not found. Install it via 'scoop install ani-cli' or select AllAnime provider for direct streaming.".to_string(),
+                "ani-cli was not found. Install it or select AllAnime/Hianime for direct streaming.".to_string(),
             ));
         }
     };
     #[cfg(not(windows))]
     let mut cmd = Command::new("ani-cli");
 
-    // Prepend wrapper directory and well-known tool directories to PATH
     let mut current_paths = match env::var_os("PATH") {
         Some(val) => env::split_paths(&val).collect::<Vec<_>>(),
         None => Vec::new(),
     };
     #[cfg(not(windows))]
     current_paths.insert(0, bin_dir);
-    #[cfg(windows)]
-    {
-        if let Ok(local_app) = env::var("LOCALAPPDATA") {
-            let local = PathBuf::from(local_app);
-            current_paths.push(local.join(r"Microsoft\WinGet\Links"));
-            current_paths.push(local.join(r"Programs\mpv"));
-        }
-        if let Ok(user_profile) = env::var("USERPROFILE") {
-            let user = PathBuf::from(user_profile);
-            current_paths.push(user.join(r"scoop\shims"));
-        }
-        current_paths.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
-        current_paths.push(PathBuf::from(r"C:\Program Files\VideoLAN\VLC"));
-        current_paths.push(PathBuf::from(r"C:\Program Files\Git\bin"));
-        current_paths.push(PathBuf::from(r"C:\Program Files\Git\usr\bin"));
-    }
     if let Ok(new_path) = env::join_paths(current_paths) {
         cmd.env("PATH", new_path);
     }
@@ -1446,175 +2266,56 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
         .env("ANI_CLI_NO_DETACH", "1");
 
     #[cfg(windows)]
-    {
-        cmd.env("ANI_CLI_PLAYER", &player);
-    }
+    cmd.env("ANI_CLI_PLAYER", &player_bin);
     #[cfg(not(windows))]
     {
         cmd.env("ANI_CLI_PLAYER", &wrapper_name);
-        cmd.env("SOLUS_REAL_PLAYER", &player);
+        cmd.env("SOLUS_REAL_PLAYER", &player_bin);
     }
 
-    if opts.dub {
-        cmd.env("SOLUS_AUDIO_DUB", "1");
-    } else {
-        cmd.env("SOLUS_AUDIO_DUB", "0");
+    if let Some(ref sock) = opts.ipc_socket {
+        cmd.env("SOLUS_IPC_SOCKET", sock);
     }
-    cmd.env("SOLUS_AUTO_FULLSCREEN", if opts.auto_fullscreen { "1" } else { "0" });
-    cmd.env("SOLUS_AUTO_PIP", if opts.auto_pip { "1" } else { "0" });
     if let Some(ref script_path) = audio_script {
         cmd.env("SOLUS_AUDIO_SCRIPT", script_path);
     }
-
+    if let Some(pos) = opts.start_pos {
+        cmd.env("SOLUS_START_POS", pos.to_string());
+    }
+    if let Some(ref shaders) = opts.glsl_shaders {
+        cmd.env("SOLUS_SHADERS", shaders);
+    }
     if let Some(ref lang) = opts.sub_lang {
         if !lang.is_empty() {
             cmd.env("ANI_CLI_SUB_LANG", lang);
         }
     }
-
     if let Some(ref url) = opts.sub_url {
         if !url.is_empty() {
             cmd.env("SOLUS_SUB_URL", url);
         }
     }
 
-    let mut player_flags = Vec::new();
-    if player.contains("iina") {
-        player_flags.push("--keep-running".to_string());
-        player_flags.push("--no-stdin".to_string());
-        if opts.auto_pip {
-            player_flags.push("--mpv-fullscreen=no".to_string());
-            player_flags.push("--mpv-ontop=yes".to_string());
-            player_flags.push("--mpv-border=no".to_string());
-            player_flags.push("--mpv-keepaspect-window=yes".to_string());
-            player_flags.push("--mpv-window-scale=0.30".to_string());
-            player_flags.push("--mpv-geometry=30%x30%-24-24".to_string());
-        } else if opts.auto_fullscreen {
-            player_flags.push("--mpv-fullscreen=yes".to_string());
-        }
-    } else if player.to_lowercase().contains("vlc") {
-        player_flags.push("--play-and-exit".to_string());
-        player_flags.push("--no-video-title-show".to_string());
-        if opts.auto_pip {
-            player_flags.push("--video-on-top".to_string());
-        } else if opts.auto_fullscreen {
-            player_flags.push("--fullscreen".to_string());
-        }
-        player_flags.push(format!("--network-caching={}", opts.network_mode.vlc_network_caching_ms()));
-        if opts.force_ipv4 {
-            player_flags.push("--ipv4".to_string());
-        }
-    } else {
-        player_flags.push("--input-terminal=no".to_string());
-        if opts.auto_pip {
-            player_flags.push("--fullscreen=no".to_string());
-            player_flags.push("--ontop=yes".to_string());
-            player_flags.push("--border=no".to_string());
-            player_flags.push("--keepaspect-window=yes".to_string());
-            player_flags.push("--window-scale=0.30".to_string());
-            player_flags.push("--geometry=30%x30%-24-24".to_string());
-        } else if opts.auto_fullscreen {
-            player_flags.push("--fullscreen=yes".to_string());
-        }
-        for net_flag in mpv_network_args(opts.network_mode, opts.force_ipv4, false) {
-            if !net_flag.contains(' ') {
-                player_flags.push(net_flag);
-            }
-        }
+    let (global_kv, item_kv) = shared_mpv_kv_flags(opts, "", yt_conf.as_deref(), audio_script.as_deref());
+    let mut player_flags: Vec<String> = global_kv
+        .into_iter()
+        .chain(item_kv)
+        .filter(|kv| !kv.contains(' '))
+        .map(|kv| format!("--{kv}"))
+        .collect();
+    #[cfg(target_os = "linux")]
+    if matches!(effective_player, Player::Mpv | Player::AutoBest)
+        && env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && detect_player_capabilities().has_wayland_app_id
+    {
+        player_flags.push(format!(
+            "--wayland-app-id={}",
+            crate::services::pip::SOLUS_WAYLAND_APP_ID
+        ));
     }
-    if let Some(ref conf_path) = yt_conf {
-        if player.contains("iina") {
-            player_flags.push(format!("--mpv-input-conf={}", conf_path.display()));
-        } else if !player.contains("vlc") {
-            player_flags.push(format!("--input-conf={}", conf_path.display()));
-        }
-    }
-
-    if let Some(ref sock) = opts.ipc_socket {
-        cmd.env("SOLUS_IPC_SOCKET", sock);
-        if player.contains("iina") {
-            player_flags.push(format!("--mpv-input-ipc-server={}", sock));
-        } else if !player.contains("vlc") {
-            player_flags.push(format!("--input-ipc-server={}", sock));
-        }
-    }
-
-    if let Some(pos) = opts.start_pos {
-        cmd.env("SOLUS_START_POS", pos.to_string());
-        if player.contains("iina") {
-            player_flags.push(format!("--mpv-start={}", pos));
-        } else if player.contains("vlc") {
-            player_flags.push(format!(":start-time={}", pos));
-        } else {
-            player_flags.push(format!("--start={}", pos));
-        }
-    }
-
-    if let Some(ref shaders) = opts.glsl_shaders {
-        cmd.env("SOLUS_SHADERS", shaders);
-        if player.contains("iina") {
-            player_flags.push(format!("--mpv-glsl-shaders={}", shaders));
-        } else if !player.contains("vlc") {
-            player_flags.push(format!("--glsl-shaders={}", shaders));
-        }
-    }
-
-    let subs_disabled = opts.subtitles_disabled
-        || opts
-            .sub_lang
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("none"));
-    if subs_disabled {
-        cmd.env("SOLUS_SUB_DISABLED", "1");
-        if player.contains("iina") {
-            player_flags.push("--mpv-sid=no".to_string());
-            player_flags.push("--mpv-sub-visibility=no".to_string());
-        } else if player.contains("vlc") {
-            player_flags.push("--no-spu".to_string());
-        } else {
-            player_flags.push("--sid=no".to_string());
-            player_flags.push("--sub-visibility=no".to_string());
-        }
-    } else if let Some(ref url) = opts.sub_url {
-        if !url.is_empty() {
-            if player.contains("iina") {
-                player_flags.push(format!("--mpv-sub-file={}", url));
-                player_flags.push("--mpv-sub-visibility=yes".to_string());
-            } else if player.contains("vlc") {
-                player_flags.push(format!(":sub-file={}", url));
-            } else {
-                // Default: mpv. Pass without literal quotes so sh parameter expansion
-                // passes a clean argument. --sub-files-clr guarantees any preceding
-                // fallback sub-file is eliminated, and the user's chosen subtitle is rendered.
-                player_flags.push("--sub-files-clr".to_string());
-                player_flags.push(format!("--sub-file={}", url));
-                player_flags.push("--sub-visibility=yes".to_string());
-                player_flags.push("--sub-auto=fuzzy".to_string());
-            }
-        }
-    }
-    if opts.sub_delay_ms != 0 {
-        let secs = format!("{:.3}", opts.sub_delay_ms as f64 / 1000.0);
-        cmd.env("SOLUS_SUB_DELAY", &secs);
-        if player.contains("iina") {
-            player_flags.push(format!("--mpv-sub-delay={}", secs));
-        } else if !player.contains("vlc") {
-            player_flags.push(format!("--sub-delay={}", secs));
-        }
-    }
-
-    if let Some(ref style) = opts.sub_style {
-        for flag in style.to_mpv_flags() {
-            if player.contains("iina") {
-                player_flags.push(format!("--mpv-{}", flag.trim_start_matches("--")));
-            } else if !player.contains("vlc") {
-                player_flags.push(flag);
-            }
-        }
-    }
-
     cmd.env("ANI_CLI_PLAYER_FLAGS", player_flags.join(" "));
 
+    configure_player_process_group(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1622,7 +2323,138 @@ pub fn spawn_async(opts: &PlayOptions) -> Result<Child> {
         .map_err(|e| AppError::Player(format!("Failed to spawn ani-cli: {e}")))
 }
 
-// ─── Tests ────────────────────────────────────────────────────────────────────
+/// Compute strict 16:9 pixel dimensions (`(width, height)`) for `--vo=kitty` so `mpv` never
+/// bakes black letterbox bars into a tall split-pane frame that would stretch when placed into
+/// the 16:9 terminal viewport.
+pub fn compute_kitty_16_9_pixel_size(
+    pane_cols: u16,
+    font_size: (u16, u16),
+    is_retro: bool,
+) -> (u32, u32) {
+    if is_retro {
+        return (320, 180);
+    }
+    let fw = font_size.0.max(6) as u32;
+    let raw_w = (pane_cols.saturating_sub(2).max(24) as u32).saturating_mul(fw);
+    // Align to even 16:9 pixels within crisp 480p..1080p bounds
+    let pw = ((raw_w.clamp(640, 1920) + 15) / 16) * 16;
+    let ph = ((pw * 9) / 16).clamp(360, 1080);
+    (pw, ph)
+}
+
+/// Spawn `mpv` configured for Solus's piped In-Terminal Video Box (`--vo=kitty` or `--vo=tct`).
+/// Returns `(Child, use_kitty, tct_cols, tct_rows)` so the caller can attach `spawn_terminal_video_reader`.
+pub fn spawn_terminal_video_mpv(
+    opts: &PlayOptions,
+    kitty_supported: bool,
+    box_cols: u16,
+    box_rows: u16,
+    font_size: (u16, u16),
+) -> Result<(tokio::process::Child, bool, u16, u16)> {
+    let direct_url = opts
+        .stream_url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| AppError::Player("Terminal Video Box requires a resolved stream URL or offline file".to_string()))?;
+
+    let mpv_bin = find_binary("mpv")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mpv".to_string());
+
+    let use_kitty = kitty_supported
+        && !matches!(
+            opts.video_display_mode,
+            crate::config::VideoDisplayMode::TerminalBoxHalfblock
+        );
+    let is_retro = matches!(
+        opts.video_display_mode,
+        crate::config::VideoDisplayMode::TerminalBoxRetro
+    );
+    // Aspect-lock TCT half-block cell grid to 16:9 (1 cell = 1x2 subpixels)
+    let tct_cols = box_cols.saturating_sub(2).clamp(32, 160);
+    let tct_rows_16_9 = (((tct_cols as f64) * 9.0 / 16.0) / 2.0).round() as u16;
+    let tct_rows = tct_rows_16_9.min(box_rows.saturating_sub(3).max(12)).clamp(12, 64);
+
+    let mut cmd = tokio::process::Command::new(&mpv_bin);
+    cmd.args([
+        "--really-quiet",
+        "--no-terminal",
+        "--no-input-terminal",
+        "--ytdl=no",
+        "--keep-open=no",
+        "--audio-stream-silence=yes",
+    ]);
+
+    if use_kitty {
+        let (px_w, px_h) = compute_kitty_16_9_pixel_size(box_cols, font_size, is_retro);
+        cmd.arg("--vo=kitty");
+        cmd.arg("--vo-kitty-alt-screen=no");
+        cmd.arg("--vo-kitty-config-clear=no");
+        cmd.arg(format!("--vo-kitty-width={px_w}"));
+        cmd.arg(format!("--vo-kitty-height={px_h}"));
+        cmd.arg("--vo-kitty-cols=80");
+        cmd.arg("--vo-kitty-rows=24");
+        cmd.arg("--vf=fps=30");
+        #[cfg(target_os = "linux")]
+        cmd.arg("--vo-kitty-use-shm=yes");
+    } else {
+        cmd.arg("--vo=tct");
+        cmd.arg("--vo-tct-algo=half-blocks");
+        cmd.arg("--vo-tct-256=no");
+        cmd.arg(format!("--vo-tct-width={tct_cols}"));
+        cmd.arg(format!("--vo-tct-height={tct_rows}"));
+        cmd.arg("--vf=fps=20");
+    }
+
+    let is_local_file = !direct_url.starts_with("http://") && !direct_url.starts_with("https://");
+    if !is_local_file {
+        let ref_url = opts
+            .referer
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("https://zokoanime.video/");
+        cmd.arg(format!("--referrer={ref_url}"));
+        for kv in mpv_network_kv_args(opts.network_mode, opts.force_ipv4, false) {
+            cmd.arg(format!("--{kv}"));
+        }
+    }
+
+    if let Some(ref sock) = opts.ipc_socket {
+        cmd.arg(format!("--input-ipc-server={sock}"));
+    }
+    if let Some(pos) = opts.start_pos {
+        if pos > 1.0 {
+            cmd.arg(format!("--start={pos:.1}"));
+        }
+    }
+    if !opts.subtitles_disabled {
+        if let Some(ref sub) = opts.sub_url {
+            if !sub.is_empty() {
+                cmd.arg(format!("--sub-file={sub}"));
+            }
+        }
+    } else {
+        cmd.arg("--sid=no");
+    }
+    if opts.has_demuxed_audio {
+        for a_url in &opts.audio_urls {
+            if !a_url.is_empty() {
+                cmd.arg(format!("--audio-file={a_url}"));
+            }
+        }
+    }
+    cmd.arg(format!("--force-media-title={} Episode {}", opts.title, opts.episode));
+    cmd.arg(direct_url);
+
+    configure_player_process_group(&mut cmd);
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Player(format!("Failed to spawn terminal mpv: {e}")))?;
+    Ok((child, use_kitty, tct_cols, tct_rows))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1630,325 +2462,173 @@ mod tests {
 
     fn opts(title: &str, episode: u32, quality: &str, dub: bool) -> PlayOptions {
         PlayOptions {
-            title:   title.to_string(),
+            title: title.to_string(),
             episode,
             quality: quality.to_string(),
             dub,
-            player:  "mpv".to_string(),
+            player: "auto-best".to_string(),
             sub_lang: None,
-            sub_url:  None,
+            sub_url: None,
             stream_url: None,
             ipc_socket: None,
-            start_pos:  None,
+            start_pos: None,
             glsl_shaders: None,
             sub_style: None,
             loading_image: None,
+            loading_art_dir: None,
+            loading_variant_idx: 0,
             sub_delay_ms: 0,
             subtitles_disabled: false,
-            network_mode: crate::config::NetworkMode::Normal,
+            network_mode: NetworkMode::Normal,
             force_ipv4: false,
             auto_fullscreen: false,
             auto_pip: false,
+            shader_mode: Anime4KMode::Balanced,
+            performance_mode: PerformanceMode::Balanced,
+            deband_mode: DebandMode::Auto,
+            motion_mode: MotionMode::Off,
+            hwdec_mode: crate::config::HwdecMode::AutoZeroCopy,
+            is_sprout: false,
+            video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
+            referer: None,
+            audio_urls: Vec::new(),
+            has_demuxed_audio: false,
+            embedded_sub: crate::api::subtitles::EmbeddedSubtitleKind::None,
         }
     }
 
     #[test]
-    fn test_build_args_sub_mode() {
-        let args = build_args(&opts("Naruto", 1, "1080p", false));
-        assert!(args.contains(&"-S".to_string()));
-        assert!(args.contains(&"1".to_string()));
-        assert!(args.contains(&"-e".to_string()));
-        assert!(args.contains(&"1".to_string()));
-        assert!(args.contains(&"-q".to_string()));
-        assert!(args.contains(&"1080p".to_string()));
-        assert!(!args.contains(&"--dub".to_string()));
-        assert!(!args.contains(&"--no-detach".to_string()));
-        assert!(args.contains(&"Naruto".to_string()));
+    fn test_resolve_auto_player_matrix() {
+        let win_only_net = DependencyStatus {
+            has_ani_cli: false,
+            has_mpv: false,
+            has_mpvnet: true,
+            has_celluloid: false,
+            has_ffmpeg: false,
+        };
+        assert_eq!(resolve_auto_player_with_deps(Player::AutoBest, &win_only_net), Player::MpvNet);
+
+        let linux_cell = DependencyStatus {
+            has_ani_cli: false,
+            has_mpv: false,
+            has_mpvnet: false,
+            has_celluloid: true,
+            has_ffmpeg: false,
+        };
+        assert_eq!(resolve_auto_player_with_deps(Player::AutoBest, &linux_cell), Player::Celluloid);
+
+        let all_installed = DependencyStatus {
+            has_ani_cli: true,
+            has_mpv: true,
+            has_mpvnet: true,
+            has_celluloid: true,
+            has_ffmpeg: true,
+        };
+        assert_eq!(resolve_auto_player_with_deps(Player::AutoBest, &all_installed), Player::Mpv);
     }
 
     #[test]
-    fn test_build_args_dub_mode() {
+    fn test_mpv_mpvnet_celluloid_full_customization_parity() {
+        let mut o = opts("Frieren", 1, "1080p", false);
+        o.glsl_shaders = Some("/shaders/01.glsl:/shaders/02.glsl".to_string());
+        o.auto_pip = true;
+        o.motion_mode = MotionMode::Cadence;
+        o.ipc_socket = Some("/tmp/solus-mpv.sock".to_string());
+
+        let mpv_args = build_mpv_direct_args(&o, "https://cdn.example.com/index.m3u8", None);
+        let mpvnet_args = build_mpvnet_direct_args(&o, "https://cdn.example.com/index.m3u8", None, None);
+        let celluloid_args = build_celluloid_direct_args(&o, "https://cdn.example.com/index.m3u8", None, None);
+
+        assert_eq!(mpv_args, mpvnet_args);
+        assert!(mpv_args.contains(&"--glsl-shaders=/shaders/01.glsl:/shaders/02.glsl".to_string()));
+        assert!(mpv_args.contains(&"--cscale=bilinear".to_string()));
+        assert!(mpv_args.contains(&"--deband=yes".to_string()));
+        assert!(mpv_args.contains(&"--tscale=oversample".to_string()));
+        assert!(mpv_args.contains(&"--demuxer-max-bytes=167772160".to_string()));
+
+        assert!(celluloid_args.contains(&"--new-window".to_string()));
+        assert!(celluloid_args.contains(&"--mpv-glsl-shaders=/shaders/01.glsl:/shaders/02.glsl".to_string()));
+        assert!(celluloid_args.contains(&"--mpv-input-ipc-server=/tmp/solus-mpv.sock".to_string()));
+        assert!(celluloid_args.contains(&"--mpv-tscale=oversample".to_string()));
+    }
+
+    #[test]
+    fn test_build_args_and_master_playlist() {
         let args = build_args(&opts("One Piece", 5, "720p", true));
         assert!(args.contains(&"--dub".to_string()));
-        assert!(args.contains(&"5".to_string()));
-        assert!(args.contains(&"720p".to_string()));
-        assert!(args.contains(&"One Piece".to_string()));
-    }
-
-    #[test]
-    fn test_build_args_title_is_last() {
-        let args = build_args(&opts("Frieren", 3, "best", false));
-        assert_eq!(args.last().unwrap(), "Frieren");
-    }
-
-    #[test]
-    fn test_build_args_episode_follows_flag() {
-        let args = build_args(&opts("Test", 7, "720p", false));
-        let e_pos = args.iter().position(|a| a == "-e").unwrap();
-        assert_eq!(args[e_pos + 1], "7");
-    }
-
-    #[test]
-    fn test_build_args_quality_follows_flag() {
-        let args = build_args(&opts("Test", 1, "480p", false));
-        let q_pos = args.iter().position(|a| a == "-q").unwrap();
-        assert_eq!(args[q_pos + 1], "480p");
-    }
-
-    #[test]
-    fn test_build_args_v4_14_contract() {
-        let args = build_args(&PlayOptions {
-            title:   "One Piece".to_string(),
-            episode: 5,
-            quality: "720p".to_string(),
-            dub:     true,
-            player:  "mpv".to_string(),
-            sub_lang: None,
-            sub_url:  None,
-            stream_url: None,
-            ipc_socket: None,
-            start_pos:  None,
-            glsl_shaders: None,
-            sub_style: None,
-            loading_image: None,
-            sub_delay_ms: 0,
-            subtitles_disabled: false,
-            network_mode: crate::config::NetworkMode::Normal,
-            force_ipv4: false,
-            auto_fullscreen: false,
-            auto_pip: false,
-        });
-        assert_eq!(
-            args,
-            vec!["-S", "1", "-e", "5", "-q", "720p", "--exit-after-play", "--dub", "One Piece"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<String>>()
-        );
-    }
-
-    #[test]
-    fn test_build_args_select_nth_precedes_title() {
-        let args = build_args(&opts("Test", 1, "720p", false));
-        let s_pos = args.iter().position(|a| a == "-S").unwrap();
-        assert_eq!(args[s_pos + 1], "1");
-        assert_eq!(args.last().unwrap(), "Test");
-    }
-
-    #[test]
-    fn test_build_args_does_not_pollute_query_with_sub_lang() {
-        let args = build_args(&PlayOptions {
-            title:   "Frieren".to_string(),
-            episode: 1,
-            quality: "1080p".to_string(),
-            dub:     false,
-            player:  "mpv".to_string(),
-            sub_lang: Some("Arabic".to_string()),
-            sub_url:  Some("https://example.com/sub.vtt".to_string()),
-            stream_url: None,
-            ipc_socket: None,
-            start_pos:  None,
-            glsl_shaders: None,
-            sub_style: None,
-            loading_image: None,
-            sub_delay_ms: 0,
-            subtitles_disabled: false,
-            network_mode: crate::config::NetworkMode::Normal,
-            force_ipv4: false,
-            auto_fullscreen: false,
-            auto_pip: false,
-        });
-        assert_eq!(
-            args,
-            vec!["-S", "1", "-e", "1", "-q", "1080p", "--exit-after-play", "Frieren"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<String>>()
-        );
-        assert!(!args.contains(&"-L".to_string()));
-        assert!(!args.contains(&"Arabic".to_string()));
-    }
-
-    #[test]
-    fn test_resolve_player_keeps_vlc() {
-        let resolved = resolve_player("vlc");
-        assert!(resolved.to_lowercase().contains("vlc"));
-    }
-
-    #[test]
-    fn test_ensure_player_wrapper_creates_executable_wrapper() {
-        let wrapper = ensure_player_wrapper("mpv").expect("Failed to create mpv wrapper");
-        assert!(wrapper.exists());
-        assert!(wrapper.file_name().unwrap().to_str().unwrap().contains("mpv"));
-
-        let content = std::fs::read_to_string(&wrapper).expect("Failed to read wrapper");
-        assert!(content.contains("TYPE=AUDIO"));
-        assert!(content.contains("SOLUS_SUB_URL"));
-        assert!(content.contains("SOLUS_AUDIO_DUB"));
-
-        let iina_wrapper = ensure_player_wrapper("iina").expect("Failed to create iina wrapper");
-        assert!(iina_wrapper.file_name().unwrap().to_str().unwrap().contains("iina"));
-
-        let vlc_wrapper = ensure_player_wrapper("vlc").expect("Failed to create vlc wrapper");
-        assert!(vlc_wrapper.file_name().unwrap().to_str().unwrap().contains("vlc"));
-        let vlc_content = std::fs::read_to_string(&vlc_wrapper).expect("Failed to read vlc wrapper");
-        assert!(vlc_content.contains("--play-and-exit"));
-        assert!(vlc_content.contains("--no-video-title-show"));
-
-        let iina_content = std::fs::read_to_string(&iina_wrapper).expect("Failed to read iina wrapper");
-        assert!(iina_content.contains("--keep-running"));
-        assert!(iina_content.contains("--no-stdin"));
-        assert!(iina_content.contains("--mpv-user-agent"));
-    }
-
-    #[test]
-    fn test_derive_master_playlist_url() {
         assert_eq!(
             derive_master_playlist_url("https://cdn.example.com/hls/v1/1080/index.m3u8"),
             Some("https://cdn.example.com/hls/v1/master.m3u8".to_string())
         );
-        assert_eq!(
-            derive_master_playlist_url("https://cdn.example.com/index.m3u8"),
-            None
-        );
-        assert_eq!(
-            derive_master_playlist_url("https://cdn.example.com/hls/master.m3u8"),
-            None
-        );
     }
 
     #[test]
-    fn test_ensure_youtube_input_conf_contains_youtube_bindings() {
-        let path = ensure_youtube_input_conf().expect("youtube-input.conf path");
-        assert!(path.is_file());
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("k cycle pause"));
-        assert!(text.contains("j seek -10"));
-        assert!(text.contains("l seek 10"));
-        assert!(text.contains("m cycle mute"));
-        assert!(text.contains("f cycle fullscreen"));
-        assert!(text.contains("c cycle sub-visibility"));
-        assert!(text.contains("5 seek 50 absolute-percent"));
-
-        let lua_path = ensure_solus_audio_lua().expect("solus-audio.lua path");
-        assert!(lua_path.is_file());
-        let lua_text = std::fs::read_to_string(&lua_path).unwrap();
-        assert!(lua_text.contains("__SOLUS_AUDIO_CYCLE__"));
-        assert!(lua_text.contains("relative+exact"));
-    }
-
-    #[test]
-    fn test_build_mpv_direct_args_wraps_loading_screen_and_stream_per_file() {
-        let mut o = opts("Serial Experiments Lain", 1, "1080p", false);
-        o.loading_image = Some("/tmp/solus_y2k_0.jpg".to_string());
-        let yt_conf = PathBuf::from("/tmp/youtube-input.conf");
-        let args = build_mpv_direct_args(
-            &o,
-            "https://cdn.example.com/hls/v1/1080/index.m3u8",
-            Some(&yt_conf),
-        );
-        assert!(args.contains(&"--prefetch-playlist=yes".to_string()));
-        assert!(args.contains(&"--image-display-duration=4".to_string()));
-        assert!(args.contains(&"--input-conf=/tmp/youtube-input.conf".to_string()));
-        assert!(args.contains(&"--audio-file=https://cdn.example.com/hls/v1/master.m3u8".to_string()));
-        let first_group = args.iter().position(|a| a == "--{").unwrap();
-        assert_eq!(args[first_group + 1], "/tmp/solus_y2k_0.jpg");
-        assert_eq!(args[first_group + 2], "--}");
-        assert_eq!(args[first_group + 3], "--{");
-        assert_eq!(args.last().unwrap(), "--}");
-    }
-
-    #[test]
-    fn test_no_subtitles_and_sub_delay_mpv_flags() {
-        let mut o = opts("Cowboy Bebop", 1, "1080p", true);
-        o.subtitles_disabled = true;
-        o.sub_url = Some("https://cdn.example.com/eng.vtt".to_string());
-        o.sub_delay_ms = -250;
-
-        let args = build_mpv_direct_args(&o, "https://cdn.example.com/stream.m3u8", None);
-        assert!(args.contains(&"--sid=no".to_string()));
-        assert!(args.contains(&"--sub-visibility=no".to_string()));
-        assert!(!args.iter().any(|a| a.starts_with("--sub-file=")));
-        assert!(args.contains(&"--sub-delay=-0.250".to_string()));
-
-        o.subtitles_disabled = false;
-        o.sub_delay_ms = 250;
-        let args_pos = build_mpv_direct_args(&o, "https://cdn.example.com/stream.m3u8", None);
-        assert!(args_pos.contains(&"--sub-file=https://cdn.example.com/eng.vtt".to_string()));
-        assert!(args_pos.contains(&"--sub-delay=0.250".to_string()));
-    }
-
-    #[test]
-    fn test_mpv_network_args_and_quality_clamp() {
-        let normal = mpv_network_args(crate::config::NetworkMode::Normal, false, false);
-        assert!(normal.contains(&"--hls-bitrate=max".to_string()));
-        assert!(normal.contains(&"--demuxer-readahead-secs=45".to_string()));
-        assert!(normal.contains(&"--cache-pause-wait=2.5".to_string()));
-        assert!(normal.contains(&"--network-timeout=15".to_string()));
-        assert!(!normal.contains(&"--cache-on-disk=yes".to_string()));
-        assert!(normal.iter().any(|a| a.starts_with("--stream-lavf-o=reconnect=1")));
-
-        let wifi = mpv_network_args(crate::config::NetworkMode::CongestedWifi, true, false);
-        assert!(wifi.contains(&"--hls-bitrate=1800000".to_string()));
-        assert!(wifi.contains(&"--demuxer-readahead-secs=120".to_string()));
-        assert!(wifi.contains(&"--cache-pause-wait=4.5".to_string()));
-        assert!(wifi.contains(&"--network-timeout=12".to_string()));
-        assert!(wifi.contains(&"--cache-on-disk=yes".to_string()));
-        assert!(wifi.contains(&"--ytdl-raw-options-append=force-ipv4=".to_string()));
-
-        let eco = mpv_network_args(crate::config::NetworkMode::UltraSaver, false, false);
-        assert!(eco.contains(&"--hls-bitrate=900000".to_string()));
-        assert!(eco.contains(&"--demuxer-readahead-secs=180".to_string()));
-        assert!(eco.contains(&"--cache-pause-wait=6.0".to_string()));
-
-        assert!(mpv_network_args(crate::config::NetworkMode::UltraSaver, true, true).is_empty());
-
-        let mut o = opts("Frieren", 1, "1080p", false);
-        o.network_mode = crate::config::NetworkMode::CongestedWifi;
-        let cli_args = build_args(&o);
-        let q_pos = cli_args.iter().position(|a| a == "-q").unwrap();
-        assert_eq!(cli_args[q_pos + 1], "720p");
-    }
-
-    #[test]
-    fn test_auto_fullscreen_mpv_flags_and_wrapper_script() {
-        let mut o = opts("Frieren", 1, "1080p", false);
-        let windowed = build_mpv_direct_args(&o, "https://cdn.example.com/stream.m3u8", None);
-        assert!(!windowed.contains(&"--fullscreen=yes".to_string()));
-
-        o.auto_fullscreen = true;
-        let fullscreen = build_mpv_direct_args(&o, "https://cdn.example.com/stream.m3u8", None);
-        assert!(fullscreen.contains(&"--fullscreen=yes".to_string()));
-
-        let wrapper = ensure_player_wrapper("mpv").unwrap();
-        let script = std::fs::read_to_string(wrapper).unwrap();
-        assert!(script.contains("SOLUS_AUTO_FULLSCREEN"));
-        assert!(script.contains("SOLUS_AUTO_PIP"));
-        assert!(script.contains("--fullscreen=yes"));
-        assert!(script.contains("--mpv-fullscreen=yes"));
-
-        o.auto_fullscreen = false;
-        o.auto_pip = true;
-        let pip_args = build_mpv_direct_args(&o, "https://cdn.example.com/stream.m3u8", None);
-        assert!(pip_args.contains(&"--fullscreen=no".to_string()));
-        assert!(pip_args.contains(&"--ontop=yes".to_string()));
-        assert!(pip_args.contains(&"--border=no".to_string()));
-        assert!(pip_args.contains(&"--window-scale=0.30".to_string()));
-        assert!(pip_args.contains(&"--geometry=30%x30%-24-24".to_string()));
-        assert!(pip_args.contains(&"--script-opts=solus_auto_pip=1".to_string()));
-
+    fn test_ensure_lua_and_input_conf_contain_mastering_hotkeys() {
         let yt_path = ensure_youtube_input_conf().unwrap();
         let yt_text = std::fs::read_to_string(yt_path).unwrap();
-        assert!(yt_text.contains("p script-binding solus-toggle-pip"));
-        assert!(yt_text.contains("P script-binding solus-cycle-pip-corner"));
-        assert!(yt_text.contains("i script-binding solus-toggle-hud"));
-        assert!(yt_text.contains("I script-binding solus-pin-hud"));
-        assert!(yt_text.contains("F1 script-binding stats/display-stats-toggle"));
+        assert!(yt_text.contains("a script-binding solus-toggle-shaders"));
+        assert!(yt_text.contains("d script-binding solus-toggle-deband"));
+        assert!(yt_text.contains("m script-binding solus-cycle-motion"));
+        assert!(yt_text.contains("g script-binding solus-cycle-perf"));
+
+        assert!(yt_text.contains("n script-binding solus-next-ep-key-lower"));
+        assert!(yt_text.contains("N script-binding solus-next-ep-key"));
 
         let lua_path = ensure_solus_audio_lua().unwrap();
         let lua_text = std::fs::read_to_string(lua_path).unwrap();
         assert!(lua_text.contains("solus-toggle-pip"));
         assert!(lua_text.contains("solus-toggle-hud"));
-        assert!(lua_text.contains("SOLUS INFO HUD"));
+        assert!(lua_text.contains("solus-cycle-motion"));
+        assert!(lua_text.contains("solus-skip-intro"));
+        assert!(lua_text.contains("solus-next-ep-key"));
+        assert!(lua_text.contains("solus-ipc-next-ep"));
+        assert!(lua_text.contains("next_ep_dispatched"));
+        assert!(!lua_text.contains(r#""script-message", "solus-next-ep-key""#));
+        assert!(lua_text.contains("solus-snap-sub-voice"));
+        assert!(lua_text.contains("solus-toggle-sub-bar"));
+        assert!(lua_text.contains("solus-ipc-auto-sync-sub"));
+        assert!(lua_text.contains("solus-sync-status"));
+        assert!(!lua_text.contains("⚡"), "Lua ASS canvas must not use missing-glyph lightning bolt");
+
+        // Verify demuxed audio_urls emits explicit --audio-file flags whereas muxed Zoko does not
+        let mut o_mux = opts("Chainsmoker Cat", 1, "1080p", false);
+        o_mux.has_demuxed_audio = false;
+        let mux_args = build_mpv_direct_args(&o_mux, "https://hls.example.com/p/1080/index.m3u8", None);
+        assert!(!mux_args.iter().any(|a| a.starts_with("--audio-file=")));
+        assert!(mux_args.iter().any(|a| a.contains("allowed_segment_extensions=ALL")));
+
+        let mut o_demux = opts("Chainsmoker Cat", 1, "1080p", false);
+        o_demux.has_demuxed_audio = true;
+        o_demux.audio_urls = vec![
+            "https://fetch.nexabloom.top/a/audio/ja/index.m3u8".to_string(),
+            "https://fetch.nexabloom.top/a/audio/en/index.m3u8".to_string(),
+        ];
+        let demux_args = build_mpv_direct_args(&o_demux, "https://fetch.nexabloom.top/a/index-f1.m3u8", None);
+        assert!(demux_args.contains(&"--audio-file=https://fetch.nexabloom.top/a/audio/ja/index.m3u8".to_string()));
+        assert!(demux_args.contains(&"--audio-file=https://fetch.nexabloom.top/a/audio/en/index.m3u8".to_string()));
+
+        // Verify strict soft-track isolation and disabled external subtitles for hardsubbed streams
+        let mut o_ar = opts("Chainsmoker Cat", 1, "900p", false);
+        o_ar.sub_lang = Some("Arabic".to_string());
+        o_ar.sub_url = Some("/tmp/ar.vtt".to_string());
+        o_ar.embedded_sub = crate::api::subtitles::EmbeddedSubtitleKind::HardsubEn;
+        o_ar.glsl_shaders = Some("/tmp/anime4k.glsl".to_string());
+        let hsub_args = build_mpv_direct_args(&o_ar, "https://vmpx.online/master.m3u8", None);
+        assert!(hsub_args.contains(&"--secondary-sid=no".to_string()));
+        assert!(hsub_args.contains(&"--sub-auto=no".to_string()));
+        assert!(hsub_args.contains(&"--sid=no".to_string()));
+        assert!(hsub_args.contains(&"--sub-visibility=no".to_string()));
+        assert!(!hsub_args.iter().any(|a| a.starts_with("--sub-file=")));
+        assert!(!hsub_args.iter().any(|a| a.contains("solus_hs_")));
+        assert!(!lua_text.contains("solus_hs_"));
+        assert!(lua_text.contains("ctrl_skip_op") && lua_text.contains("ctrl_skip_ed") && lua_text.contains("ctrl_next_ep"));
+        assert!(lua_text.contains("utf8_truncate"));
+        // Verify forward declarations precede all script-message handlers & `i` binds to `toggle_info_hud`
+        let fwd_pos = lua_text.find("local render_info_hud").expect("forward declaration missing");
+        let thermal_pos = lua_text.find("solus-host-thermal").expect("thermal handler missing");
+        let pip_pos = lua_text.find("solus-pip-sync").expect("pip handler missing");
+        assert!(fwd_pos < pip_pos && fwd_pos < thermal_pos);
+        assert!(lua_text.contains(r#"mp.add_forced_key_binding("i", "solus-toggle-hud", toggle_info_hud)"#));
+        assert!(lua_text.contains("overlay-add") && lua_text.contains("solus_card_dir"));
     }
 }

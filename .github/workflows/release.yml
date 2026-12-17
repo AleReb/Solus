@@ -40,6 +40,11 @@ jobs:
             label: linux-x86_64
             artifact_name: solus-linux-x86_64
             binary_name: solus
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            label: linux-aarch64
+            artifact_name: solus-linux-aarch64
+            binary_name: solus
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: windows-x86_64
@@ -129,10 +134,59 @@ jobs:
             echo "commit_msg=$commit_msg"
           } >> "$GITHUB_OUTPUT"
 
-      - name: generate sha256 checksums
+      - name: generate sha256 checksums and latest.json manifest
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TS: ${{ steps.meta.outputs.commit_ts }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          COMMIT_MSG: ${{ steps.meta.outputs.commit_msg }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           (cd artifacts && sha256sum solus-* ani-tui-* > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          tag = os.environ["RELEASE_TAG"]
+          sha = os.environ["RELEASE_SHA"]
+          ts = os.environ["RELEASE_TS"]
+          short_sha = os.environ["SHORT_SHA"]
+          commit_msg = os.environ["COMMIT_MSG"]
+          repo = os.environ["REPO_SLUG"]
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+
+          notes_block = "\n".join([
+              f"<!-- solus-sha:{sha} -->",
+              f"<!-- solus-ts:{ts} -->",
+              "<!-- solus-notes-start -->",
+              "- [NEW] Batch Queue 'No Subtitles' Option & Bulk Queue Toggle (Special thanks to Yawnos for suggesting this!): You can now batch-add episodes with subtitles turned off—no more editing queued episodes one by one. How to use: Press 'E' on any anime's Detail screen to open the Batch Queue menu, press 'l' to select [No Subtitles] (or press 'Tab' to switch to DUB, which now auto-defaults to No Subtitles), then press 'Enter' to queue. Already queued episodes? Open Watch Queue ('Q') and press 'N' (or right-click any queued item) to toggle subtitles Off/English for the entire queue at once.",
+              "- [NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.",
+              "- [IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.",
+              "- [IMPROVED] Rate-Limit-Free Auto-Updater, Linux ARM64 Builds & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first, now includes prebuilt Linux ARM64 binaries, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.",
+              "- [FIXED] Orphan-Free Process Cleanup & Instant-EOF Circuit Breaker: Bounded background yt-dlp/ffmpeg workers with concurrency limits and kill-on-drop, isolated mpv/ani-cli in Unix process groups with full tree-kill on stop, and added a 3-strike instant-EOF circuit breaker so broken streams never spin through your Watch Queue. How to use: Works automatically in the background for cleaner CPU/RAM usage and safer auto-advance.",
+              "<!-- solus-notes-end -->",
+              f"Automated build for commit `{short_sha}`: {commit_msg}",
+          ])
+
+          artifacts_dir = pathlib.Path("artifacts")
+          assets = []
+          for p in sorted(artifacts_dir.iterdir()):
+              if p.is_file() and p.name != "latest.json":
+                  assets.append({
+                      "name": p.name,
+                      "browser_download_url": f"{base_dl}/{p.name}",
+                  })
+
+          manifest = {
+              "tag_name": tag,
+              "body": notes_block,
+              "assets": assets,
+          }
+          (artifacts_dir / "latest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
 
       - name: create release
         uses: softprops/action-gh-release@v2
@@ -143,10 +197,11 @@ jobs:
             <!-- solus-sha:${{ github.sha }} -->
             <!-- solus-ts:${{ steps.meta.outputs.commit_ts }} -->
             <!-- solus-notes-start -->
-            - [NEW] Direct MyAnimeList Sign-In (Zero Setup Required): Connect your MyAnimeList account directly inside Solus using just your username and password for full two-way syncing, or pull any public list by username alone. How to use: Press 'L' from the Home screen, press 'Tab' to focus MyAnimeList, then press 'p' for Password Login or 'u' for Username Sync.
-            - [FIXED] Full AniList & MyAnimeList Library Sync: My Watchlist now pulls every anime from your connected AniList and MyAnimeList accounts across all 5 categories (Watching, Plan to Watch, Completed, On-Hold, and Dropped) so zero shows are left behind. How to use: Press 'R' on the Home screen (or 'r' inside 'L') to refresh your lists.
-            - [NEW] Status Labels on Watchlist Cards: Every anime in My Watchlist now shows its status tag ( Watch, 󰃰 Plan, 󰄬 Done, 󰏤 Hold, 󰅖 Drop) right next to its rating and show type. How to use: Press '2' on the Home screen to jump directly to My Watchlist.
-            - [NEW] Status & List Picker Popup: Label or move any anime between Watching, Plan to Watch, Completed, On-Hold, Dropped, or Remove across AniList, MyAnimeList, Both, or Local in one step. How to use: Highlight any anime and press '+' -> use 'Tab' or '←/→' to choose where to save, then press '1'–'6' (or '↑/↓' + 'Enter') to apply.
+            - [NEW] Batch Queue 'No Subtitles' Option & Bulk Queue Toggle (Special thanks to Yawnos for suggesting this!): You can now batch-add episodes with subtitles turned off—no more editing queued episodes one by one. How to use: Press 'E' on any anime's Detail screen to open the Batch Queue menu, press 'l' to select [No Subtitles] (or press 'Tab' to switch to DUB, which now auto-defaults to No Subtitles), then press 'Enter' to queue. Already queued episodes? Open Watch Queue ('Q') and press 'N' (or right-click any queued item) to toggle subtitles Off/English for the entire queue at once.
+            - [NEW] Right-Click Context Menus with Keybind Parity: Right-click any anime card on Home, episode on Detail, item in Watch Queue or Saved Playlists, Search result, or Release Calendar entry to play, enqueue, manage playlists, download, or toggle watchlist. How to use: Right-click any item (or press '.' to open via keyboard); every option shows its matching shortcut inline.
+            - [IMPROVED] Transparent Settings & Update Overlays: Removed the solid dark backgrounds from Control Hub v2 ('s') and Update/What's New modals so your terminal transparency and wallpaper shine cleanly through every panel. How to use: Press 's' anywhere in Solus to open the transparent Control Hub.
+            - [IMPROVED] Rate-Limit-Free Auto-Updater, Linux ARM64 Builds & Instant Relaunch: Checks GitHub's CDN release manifest (latest.json) first, now includes prebuilt Linux ARM64 binaries, and lets you relaunch directly into the new version in one keypress. How to use: Press 'Enter' when an update finishes downloading to relaunch seamlessly.
+            - [FIXED] Orphan-Free Process Cleanup & Instant-EOF Circuit Breaker: Bounded background yt-dlp/ffmpeg workers with concurrency limits and kill-on-drop, isolated mpv/ani-cli in Unix process groups with full tree-kill on stop, and added a 3-strike instant-EOF circuit breaker so broken streams never spin through your Watch Queue. How to use: Works automatically in the background for cleaner CPU/RAM usage and safer auto-advance.
             <!-- solus-notes-end -->
             Automated build for commit `${{ steps.meta.outputs.short_sha }}`: ${{ steps.meta.outputs.commit_msg }}
           files: artifacts/*

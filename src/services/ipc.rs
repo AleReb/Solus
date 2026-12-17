@@ -138,12 +138,18 @@ pub struct HotSwitchRequest {
     pub sub_delay_ms:       i32,
     pub media_title:        String,
     pub osd_label:          String,
+    pub referer:            Option<String>,
 }
 
 pub fn build_hot_switch_commands(req: &HotSwitchRequest) -> Vec<Value> {
+    let ref_url = req
+        .referer
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or("https://zokoanime.video/");
     let mut cmds = vec![
         serde_json::json!({ "command": ["set_property", "start", format!("{:.2}", req.resume_pos.max(0.0))] }),
-        serde_json::json!({ "command": ["set_property", "referrer", "https://zokoanime.video/"] }),
+        serde_json::json!({ "command": ["set_property", "referrer", ref_url] }),
         serde_json::json!({ "command": ["set_property", "force-media-title", req.media_title] }),
     ];
     if let Some(ref audio) = req.audio_file {
@@ -223,6 +229,66 @@ pub fn send_set_fullscreen(fullscreen: bool) -> bool {
     all_ok
 }
 
+fn extract_client_message_f64_arg(line: &str, arg_idx: usize) -> Option<f64> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let args = v.get("args")?.as_array()?;
+    let item = args.get(arg_idx)?;
+    if let Some(n) = item.as_f64() {
+        Some(n)
+    } else if let Some(s) = item.as_str() {
+        s.trim().parse::<f64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Push live host thermal & power telemetry into running `mpv` for the Resource/Thermal HUD.
+pub fn send_host_thermal_snapshot(snap: &crate::services::platform::PowerThermalSnapshot) -> bool {
+    let batt_s = if snap.on_battery { "1" } else { "0" };
+    let pct_s = snap
+        .battery_pct
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-1".to_string());
+    let tier_s = snap.thermal_level.as_u8().to_string();
+    let temp_s = snap
+        .temp_celsius
+        .map(|t| format!("{t:.1}"))
+        .unwrap_or_else(|| "-1".to_string());
+    let cmd = serde_json::json!({
+        "command": ["script-message", "solus-host-thermal", batt_s, pct_s, tier_s, temp_s]
+    });
+    try_send_via_active_monitor(&cmd.to_string())
+}
+
+/// Push Speech-VAD voice synchronization status and optional updated `sub-delay` live into running mpv.
+pub fn send_sub_sync_result(
+    ok: bool,
+    delay_secs: Option<f64>,
+    confidence_pct: u8,
+    message: &str,
+) -> bool {
+    let payload = serde_json::json!({
+        "ok": ok,
+        "delay_secs": delay_secs,
+        "confidence": confidence_pct,
+        "message": message,
+    });
+    let mut cmds = Vec::new();
+    if ok {
+        if let Some(delay) = delay_secs {
+            cmds.push(serde_json::json!({ "command": ["set_property", "sub-delay", delay] }));
+        }
+    }
+    cmds.push(serde_json::json!({ "command": ["script-message", "solus-sync-status", payload.to_string()] }));
+    let mut all_ok = true;
+    for cmd in cmds {
+        if !try_send_via_active_monitor(&cmd.to_string()) {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
 /// Labels for the 6 Picture-in-Picture corner & window size presets.
 pub const PIP_CORNER_LABELS: [&str; 6] = [
     "Bottom-Right 30%",
@@ -235,15 +301,21 @@ pub const PIP_CORNER_LABELS: [&str; 6] = [
 
 /// Build mpv IPC JSON commands to toggle borderless always-on-top Picture-in-Picture mode.
 pub fn build_set_pip_mode_commands(enabled: bool) -> Vec<Value> {
+    build_set_pip_mode_commands_for_corner(enabled, 0)
+}
+
+/// Build mpv IPC JSON commands to toggle PiP mode using a specific corner preset index.
+pub fn build_set_pip_mode_commands_for_corner(enabled: bool, corner_idx: usize) -> Vec<Value> {
+    let preset = crate::services::pip::pip_preset(corner_idx);
     if enabled {
         vec![
             serde_json::json!({ "command": ["set_property", "fullscreen", false] }),
             serde_json::json!({ "command": ["set_property", "ontop", true] }),
             serde_json::json!({ "command": ["set_property", "border", false] }),
             serde_json::json!({ "command": ["set_property", "keepaspect-window", true] }),
-            serde_json::json!({ "command": ["set_property", "window-scale", 0.30] }),
-            serde_json::json!({ "command": ["set_property", "geometry", "30%x30%-24-24"] }),
-            serde_json::json!({ "command": ["show-text", "◈ Picture-in-Picture: ON ([p] toggle, [P] corner)", 2400] }),
+            serde_json::json!({ "command": ["set_property", "window-scale", preset.scale] }),
+            serde_json::json!({ "command": ["set_property", "geometry", preset.mpv_geometry] }),
+            serde_json::json!({ "command": ["show-text", format!("◈ Picture-in-Picture: {} ([p] toggle, [P] corner)", preset.label), 2400] }),
         ]
     } else {
         vec![
@@ -256,8 +328,17 @@ pub fn build_set_pip_mode_commands(enabled: bool) -> Vec<Value> {
     }
 }
 
+#[allow(dead_code)]
 pub fn send_set_pip_mode(enabled: bool) -> bool {
-    let cmds = build_set_pip_mode_commands(enabled);
+    send_set_pip_mode_for_corner(enabled, 0)
+}
+
+pub fn send_set_pip_mode_for_corner(enabled: bool, corner_idx: usize) -> bool {
+    let mut cmds = build_set_pip_mode_commands_for_corner(enabled, corner_idx);
+    let idx = corner_idx % PIP_CORNER_LABELS.len();
+    cmds.push(serde_json::json!({
+        "command": ["script-message", "solus-pip-sync", if enabled { "1" } else { "0" }, idx.to_string()]
+    }));
     let mut all_ok = true;
     for cmd in cmds {
         if !try_send_via_active_monitor(&cmd.to_string()) {
@@ -271,6 +352,7 @@ pub fn build_cycle_pip_corner_commands() -> Vec<Value> {
     vec![serde_json::json!({ "command": ["script-binding", "solus-cycle-pip-corner"] })]
 }
 
+#[allow(dead_code)]
 pub fn send_cycle_pip_corner() -> bool {
     let cmds = build_cycle_pip_corner_commands();
     let mut all_ok = true;
@@ -280,6 +362,11 @@ pub fn send_cycle_pip_corner() -> bool {
         }
     }
     all_ok
+}
+
+/// Apply a specific PiP corner preset in running `mpv` and sync Lua's internal PiP state.
+pub fn send_apply_pip_corner(corner_idx: usize) -> bool {
+    send_set_pip_mode_for_corner(true, corner_idx)
 }
 
 pub fn build_toggle_info_hud_commands() -> Vec<Value> {
@@ -348,12 +435,15 @@ pub fn parse_numeric_property_change(line: &str, target_name: &str) -> Option<f6
 pub const PLAYBACK_EXIT_UNKNOWN: u8 = 0;
 pub const PLAYBACK_EXIT_NATURAL_EOF: u8 = 1;
 pub const PLAYBACK_EXIT_USER_QUIT: u8 = 2;
+pub const PLAYBACK_EXIT_STREAM_FAILED: u8 = 3;
 
 /// Configuration for launching an mpv IPC monitoring session.
 pub struct IpcMonitorConfig {
     pub anime_id:           i64,
     pub mal_id:             Option<i64>,
     pub episode:            u32,
+    pub next_episode:       Option<u32>,
+    pub sub_path:           Option<String>,
     pub sock_path:          String,
     pub pool:               SqlitePool,
     pub tx:                 Sender<AppMessage>,
@@ -367,11 +457,37 @@ pub struct IpcMonitorConfig {
 
 /// Parse `end-file` event reason from mpv JSON-RPC (`"eof"`, `"quit"`, `"stop"`, `"error"`).
 pub fn parse_end_file_reason(line: &str) -> Option<String> {
+    parse_end_file_event(line).map(|(reason, _)| reason)
+}
+
+/// Parse `end-file` event returning `(reason, has_file_error)`.
+/// In `mpv`, network/HLS/seek drops can emit `reason == "eof"` alongside a non-empty `file_error`.
+pub fn parse_end_file_event(line: &str) -> Option<(String, bool)> {
     let parsed: Value = serde_json::from_str(line).ok()?;
     if parsed.get("event")?.as_str()? == "end-file" {
-        return parsed.get("reason")?.as_str().map(|s| s.to_string());
+        let reason = parsed.get("reason")?.as_str()?.to_string();
+        let has_file_error = parsed
+            .get("file_error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        return Some((reason, has_file_error));
     }
     None
+}
+
+/// Verify whether an EOF occurred genuinely near the end of the episode rather than on a
+/// mid-stream network drop or failed seek.
+pub fn is_true_natural_eof(pos: f64, duration: f64) -> bool {
+    if !pos.is_finite() || !duration.is_finite() || duration <= 0.0 || pos <= 0.0 {
+        return false;
+    }
+    if duration >= 60.0 {
+        (pos / duration) >= 0.85
+    } else if duration >= 10.0 {
+        pos >= (duration - 3.0).max(duration * 0.85)
+    } else {
+        false
+    }
 }
 
 /// Parse `playlist-pos` property changes from mpv JSON-RPC.
@@ -410,17 +526,17 @@ pub fn format_y2k_loader_osd(elapsed_ms: u64) -> String {
     )
 }
 
-/// Format an ASS `osd-overlay` vector bar positioned directly inside the 1280x720 loading card's bar track.
+/// Format an ASS `osd-overlay` vector bar (outer border + animated fill together in 1280x720 coordinates
+/// so outline and progress bar never drift on 16:10 or ultrawide displays).
 pub fn format_loader_ass_overlay(elapsed_ms: u64) -> String {
-    // Smoothly advance 0% -> 95% over 2.5s, then pulse gently while waiting for first video frame
     let pct = if elapsed_ms < 2500 {
         (elapsed_ms as f64 / 2500.0) * 0.95
     } else {
         0.95
     };
-    let bar_w = ((568.0 * pct).round() as u32).clamp(16, 568);
+    let bar_w = ((572.0 * pct).round() as u32).clamp(16, 572);
     format!(
-        "{{\\an7\\pos(600,398)\\p1\\bord0\\shad0\\1c&HFFFFFF&}}m 0 0 l {bar_w} 0 l {bar_w} 14 l 0 14{{\\p0}}"
+        "{{\\an7\\pos(594,386)\\bord2\\shad0\\1c&H100C09&\\3c&HBDA82D&\\p1}}m 0 0 l 580 0 l 580 26 l 0 26{{\\p0}}\n{{\\an7\\pos(598,390)\\bord0\\shad0\\1c&HFFFFFF&\\p1}}m 0 0 l {bar_w} 0 l {bar_w} 18 l 0 18{{\\p0}}"
     )
 }
 
@@ -585,10 +701,9 @@ async fn run_mpv_ipc_monitor(config: IpcMonitorConfig) {
     let sock_path_for_cleanup = config.sock_path.clone();
     set_active_socket_path(Some(config.sock_path.clone()));
 
-    // Spawn AniSkip resolution completely in the background so IPC connection and
-    // loading-screen animation / playlist-next never stall waiting on network calls.
+    // Spawn AniSkip resolution in the background (needed both for auto-skip AND interactive Skip Intro/Outro pills).
     let (skip_tx, skip_rx) = tokio::sync::oneshot::channel::<Vec<SkipResult>>();
-    if config.skip_intervals.is_empty() && config.auto_skip_intro {
+    if config.skip_intervals.is_empty() {
         let mal_hint = config.mal_id;
         let aid = config.anime_id;
         let ep = config.episode;
@@ -648,6 +763,33 @@ async fn run_mpv_ipc_monitor(config: IpcMonitorConfig) {
     let _ = std::fs::remove_file(&sock_path_for_cleanup);
 }
 
+fn build_player_ctx_payload(
+    episode: u32,
+    next_episode: Option<u32>,
+    skip_intervals: &[SkipResult],
+    sub_path: Option<&str>,
+) -> String {
+    let op = skip_intervals
+        .iter()
+        .find(|s| s.skip_type == "op" || s.skip_type == "mixed-op");
+    let ed = skip_intervals
+        .iter()
+        .find(|s| s.skip_type == "ed" || s.skip_type == "mixed-ed");
+    let ctx = serde_json::json!({
+        "ep": episode,
+        "next_ep": next_episode,
+        "op_start": op.map(|s| s.interval.start_time),
+        "op_end": op.map(|s| s.interval.end_time),
+        "ed_start": ed.map(|s| s.interval.start_time),
+        "ed_end": ed.map(|s| s.interval.end_time),
+        "sub_path": sub_path,
+    });
+    serde_json::json!({
+        "command": ["script-message", "solus-player-ctx", ctx.to_string()]
+    })
+    .to_string()
+}
+
 async fn drive_ipc_stream<S>(
     stream: S,
     config: IpcMonitorConfig,
@@ -659,6 +801,8 @@ async fn drive_ipc_stream<S>(
         anime_id,
         mal_id: _,
         episode,
+        next_episode,
+        sub_path,
         sock_path,
         pool,
         tx,
@@ -676,7 +820,7 @@ async fn drive_ipc_stream<S>(
     set_active_ipc_sender(Some(cmd_tx.clone()));
     set_playback_paused_for_cache(false);
 
-    // Subscribe to time-pos, duration, track-list, playlist-pos, eof-reached, and live buffer telemetry
+    // Subscribe to time-pos, duration, track-list, playlist-pos, eof-reached, buffer telemetry, and sub-delay
     let observe_cmds = [
         r#"{"command": ["observe_property", 1, "time-pos"]}"#,
         r#"{"command": ["observe_property", 2, "duration"]}"#,
@@ -687,10 +831,13 @@ async fn drive_ipc_stream<S>(
         r#"{"command": ["observe_property", 7, "cache-buffering-state"]}"#,
         r#"{"command": ["observe_property", 8, "cache-speed"]}"#,
         r#"{"command": ["observe_property", 9, "demuxer-cache-state"]}"#,
+        r#"{"command": ["observe_property", 10, "sub-delay"]}"#,
     ];
     for cmd in observe_cmds {
         let _ = writer_half.write_all(format!("{}\n", cmd).as_bytes()).await;
     }
+    let init_ctx = build_player_ctx_payload(episode, next_episode, &skip_intervals, sub_path.as_deref());
+    let _ = writer_half.write_all(format!("{init_ctx}\n").as_bytes()).await;
     let _ = writer_half.flush().await;
 
     let mut reader = BufReader::new(reader_half).lines();
@@ -715,6 +862,7 @@ async fn drive_ipc_stream<S>(
     let mut cache_fw_bytes: u64 = 0;
     let mut cache_speed_bps: f64 = 0.0;
     let mut last_telemetry_emit = tokio::time::Instant::now();
+    let mut next_ep_sent = false;
 
     loop {
         tokio::select! {
@@ -724,6 +872,14 @@ async fn drive_ipc_stream<S>(
                 if let Ok(skips) = skip_res {
                     if skip_intervals.is_empty() && !skips.is_empty() {
                         skip_intervals = skips;
+                        let ctx_cmd = build_player_ctx_payload(
+                            episode,
+                            next_episode,
+                            &skip_intervals,
+                            sub_path.as_deref(),
+                        );
+                        let _ = writer_half.write_all(format!("{ctx_cmd}\n").as_bytes()).await;
+                        let _ = writer_half.flush().await;
                     }
                 }
             }
@@ -765,33 +921,83 @@ async fn drive_ipc_stream<S>(
                     break;
                 };
 
+                if line.contains("client-message") && line.contains("solus-ipc-next-ep") {
+                    if !next_ep_sent {
+                        next_ep_sent = true;
+                        let _ = tx.send(AppMessage::NextEpisodeRequested).await;
+                    }
+                    continue;
+                }
+
+                if line.contains("client-message") && line.contains("solus-ipc-auto-sync-sub") {
+                    let requested_pos = extract_client_message_f64_arg(&line, 1).unwrap_or(current_pos);
+                    let _ = tx
+                        .send(AppMessage::AutoSyncSubRequested {
+                            time_pos_secs: requested_pos,
+                        })
+                        .await;
+                    continue;
+                }
+
+                if line.contains("client-message") && line.contains("solus-ipc-toggle-pip") {
+                    let enabled = extract_client_message_f64_arg(&line, 1).unwrap_or(0.0) >= 0.5;
+                    let corner_idx = extract_client_message_f64_arg(&line, 2)
+                        .map(|v| v.max(0.0) as usize);
+                    let _ = tx
+                        .send(AppMessage::PipToggleFromPlayer {
+                            enabled,
+                            corner_idx,
+                        })
+                        .await;
+                    continue;
+                }
+
+                if line.contains("client-message") && line.contains("solus-ipc-cycle-pip") {
+                    let corner_idx = extract_client_message_f64_arg(&line, 1)
+                        .map(|v| v.max(0.0) as usize)
+                        .unwrap_or(0);
+                    let _ = tx
+                        .send(AppMessage::PipCornerFromPlayer { corner_idx })
+                        .await;
+                    continue;
+                }
+
                 if let Some(pos) = parse_playlist_pos_change(&line) {
                     if pos >= 1 {
                         stream_started = true;
                     }
                 }
 
-                if let Some(reason) = parse_end_file_reason(&line) {
+                if let Some((reason, has_file_error)) = parse_end_file_event(&line) {
                     if let Some(ref kind) = playback_exit_kind {
                         if reason == "quit" {
                             kind.store(PLAYBACK_EXIT_USER_QUIT, Ordering::Relaxed);
+                        } else if !stream_started && current_duration <= 10.0 && current_pos <= 1.5 && (reason == "eof" || reason == "error") {
+                            kind.store(PLAYBACK_EXIT_STREAM_FAILED, Ordering::Relaxed);
                         } else if reason == "eof"
-                            && (stream_started || current_duration > 10.0 || current_pos > 1.0)
+                            && !has_file_error
+                            && is_true_natural_eof(current_pos, current_duration)
                         {
                             kind.store(PLAYBACK_EXIT_NATURAL_EOF, Ordering::Relaxed);
+                        } else if reason == "error" || has_file_error || reason == "eof" {
+                            kind.store(PLAYBACK_EXIT_STREAM_FAILED, Ordering::Relaxed);
                         }
                     }
                 }
 
                 if parse_bool_property_change(&line, "eof-reached") == Some(true)
-                    && (stream_started || current_duration > 10.0 || current_pos > 1.0)
+                    && stream_started
                 {
-                    if let Some(ref kind) = playback_exit_kind {
-                        kind.store(PLAYBACK_EXIT_NATURAL_EOF, Ordering::Relaxed);
+                    if is_true_natural_eof(current_pos, current_duration) {
+                        if let Some(ref kind) = playback_exit_kind {
+                            kind.store(PLAYBACK_EXIT_NATURAL_EOF, Ordering::Relaxed);
+                        }
+                        let _ = writer_half.write_all(b"{\"command\":[\"quit\"]}\n").await;
+                        let _ = writer_half.flush().await;
+                        break;
+                    } else if let Some(ref kind) = playback_exit_kind {
+                        kind.store(PLAYBACK_EXIT_STREAM_FAILED, Ordering::Relaxed);
                     }
-                    let _ = writer_half.write_all(b"{\"command\":[\"quit\"]}\n").await;
-                    let _ = writer_half.flush().await;
-                    break;
                 }
 
                 if in_loading_screen {
@@ -868,6 +1074,12 @@ async fn drive_ipc_stream<S>(
 
                 if let Some((name, val)) = parse_property_change(&line) {
                     match name.as_str() {
+                        "sub-delay" => {
+                            let delay_ms = (val * 1000.0).round() as i32;
+                            let _ = tx
+                                .send(AppMessage::PlayerSubDelayChanged { anime_id, delay_ms })
+                                .await;
+                        }
                         "duration" => {
                             current_duration = val;
                         }
@@ -955,9 +1167,9 @@ async fn drive_ipc_stream<S>(
                                 let _ = tx.send(AppMessage::NearEofPrefetch(anime_id, episode)).await;
                             }
 
-                            // 3. Throttle progress updates to UI and database
+                            // 3. Throttle progress updates to UI and database (every ~2s or 1.5s seek jump)
                             let now_instant = tokio::time::Instant::now();
-                            if (current_pos - last_saved_pos).abs() >= 3.0 || now_instant.duration_since(last_save_time).as_secs() >= 4 {
+                            if (current_pos - last_saved_pos).abs() >= 1.5 || now_instant.duration_since(last_save_time).as_secs() >= 2 {
                                 last_saved_pos = current_pos;
                                 last_save_time = now_instant;
                                 let now_unix = std::time::SystemTime::now()
@@ -995,12 +1207,32 @@ async fn drive_ipc_stream<S>(
     clear_active_monitor_if_same(&sock_path, &cmd_tx);
     set_playback_paused_for_cache(false);
 
-    // On player exit, persist the final position
+    // On player exit, persist final position and ensure completion scrobble isn't lost
     if current_pos > 0.0 {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
+        if !scrobbled && is_completion_threshold_reached(current_pos, current_duration) {
+            let _ = db::user::record_watched(&pool, anime_id, episode as i64, now_unix).await;
+            let pool_clone = pool.clone();
+            let mut auth_clone = auth.clone();
+            let trackers_clone = trackers.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(anime)) = db::cache::get_anime(&pool_clone, anime_id).await {
+                    let _ = crate::services::scrobble::sync_episode_watched_all(
+                        &pool_clone,
+                        &anime,
+                        episode,
+                        &mut auth_clone,
+                        &trackers_clone,
+                        now_unix,
+                    )
+                    .await;
+                }
+            });
+            let _ = tx.send(AppMessage::EpisodeAutoScrobbled(anime_id, episode)).await;
+        }
         let _ = db::user::save_playback_progress(
             &pool,
             anime_id,
@@ -1092,6 +1324,8 @@ mod tests {
             anime_id: 1,
             mal_id: None,
             episode: 1,
+            next_episode: Some(2),
+            sub_path: None,
             sock_path: r"\\.\pipe\solus-mpv-1-1".to_string(),
             pool,
             tx,
@@ -1112,13 +1346,15 @@ mod tests {
         let (server_read, _server_write) = tokio::io::split(server_io);
         let mut lines = BufReader::new(server_read).lines();
 
-        // First nine commands must be observe_property subscriptions
+        // First ten commands must be observe_property subscriptions (+ init script-message)
         let mut observed = Vec::new();
-        for _ in 0..9 {
+        for _ in 0..10 {
             let line = lines.next_line().await.unwrap().unwrap();
             assert!(line.contains("observe_property"));
             observed.push(line);
         }
+        let ctx_line = lines.next_line().await.unwrap().unwrap();
+        assert!(ctx_line.contains("solus-player-ctx"));
         assert!(observed[4].contains("eof-reached"));
         assert!(observed[5].contains("paused-for-cache"));
         assert!(observed[6].contains("cache-buffering-state"));
@@ -1198,6 +1434,17 @@ mod tests {
             parse_end_file_reason(r#"{"event":"end-file","reason":"stop"}"#).as_deref(),
             Some("stop")
         );
+        assert_eq!(
+            parse_end_file_event(r#"{"event":"end-file","reason":"eof","file_error":"loading failed"}"#),
+            Some(("eof".to_string(), true))
+        );
+        assert_eq!(
+            parse_end_file_event(r#"{"event":"end-file","reason":"eof"}"#),
+            Some(("eof".to_string(), false))
+        );
+        assert!(!is_true_natural_eof(420.0, 1440.0)); // mid-episode stream drop (~29%)
+        assert!(!is_true_natural_eof(0.0, 0.0));      // unknown duration
+        assert!(is_true_natural_eof(1380.0, 1440.0)); // near end (~95.8%)
     }
 
     #[test]
@@ -1222,6 +1469,7 @@ mod tests {
             sub_delay_ms: -250,
             media_title: "Frieren Episode 12".into(),
             osd_label: "Auto-ABR: 720p (~1.6 Mbps)".into(),
+            referer: None,
         });
         let joined: Vec<String> = cmds.iter().map(|v| v.to_string()).collect();
         assert!(joined.iter().any(|s| s.contains("\"referrer\",\"https://zokoanime.video/\"")));

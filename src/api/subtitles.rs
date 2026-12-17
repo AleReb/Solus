@@ -19,6 +19,12 @@ pub struct QualityOption {
     pub tbr_kbps: Option<u32>,
     #[serde(default)]
     pub fps_x10: Option<u32>,
+    #[serde(default)]
+    pub audio_urls: Vec<String>,
+    #[serde(default)]
+    pub has_demuxed_audio: bool,
+    #[serde(default)]
+    pub needs_hls_proxy: bool,
 }
 
 impl QualityOption {
@@ -31,6 +37,9 @@ impl QualityOption {
             height,
             tbr_kbps: None,
             fps_x10: None,
+            audio_urls: Vec::new(),
+            has_demuxed_audio: false,
+            needs_hls_proxy: false,
         }
     }
 
@@ -345,12 +354,28 @@ pub fn build_http_client(force_ipv4: bool, timeout_secs: u64) -> reqwest::Client
     builder.build().unwrap_or_default()
 }
 
+/// Provenance / verification tier of a subtitle track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubtitleSource {
+    /// Delivered directly by the streaming provider alongside the exact video stream (0ms frame-accurate).
+    #[default]
+    StreamNative,
+    /// Matched via exact IMDb ID + Season + Episode and verified against the 0ms stream anchor.
+    ImdbExact,
+    /// Matched via strictly title + season + episode verified external search.
+    ExternalVerified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleOption {
     pub code: String,
     pub name: String,
     pub stream_label: String,
     pub url: String,
+    #[serde(default)]
+    pub source: SubtitleSource,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
 }
 
 /// Explicit subtitle preference for launch intent, queue persistence, and profile defaults.
@@ -372,6 +397,29 @@ pub struct AudioTrackOption {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EmbeddedSubtitleKind {
+    #[default]
+    None,
+    HardsubEn,
+    SoftMuxed,
+}
+
+impl EmbeddedSubtitleKind {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::None => "Clean",
+            Self::HardsubEn => "Hardsub EN",
+            Self::SoftMuxed => "Muxed Sub",
+        }
+    }
+
+    pub fn has_baked_english(self) -> bool {
+        matches!(self, Self::HardsubEn)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderOption {
     pub id: String,
@@ -382,6 +430,82 @@ pub struct ProviderOption {
     pub subtitles: Vec<SubtitleOption>,
     pub supports_sub: bool,
     pub supports_dub: bool,
+    #[serde(default)]
+    pub is_verified: bool,
+    #[serde(default)]
+    pub verified_res: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub needs_hls_proxy: bool,
+    #[serde(default)]
+    pub embedded_sub: EmbeddedSubtitleKind,
+}
+
+/// Canonical multi-alias identity passed to stream providers so we never prompt the user
+/// for a playback query and never match spin-offs / OVAs by mistake.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct AnimeSearchIdentity {
+    pub anilist_id: i64,
+    pub mal_id: Option<i64>,
+    pub title_english: Option<String>,
+    pub title_romaji: String,
+    pub title_native: Option<String>,
+    pub synonyms: Vec<String>,
+    pub season_year: Option<i64>,
+    pub expected_episodes: Option<u32>,
+    pub format: Option<String>,
+}
+
+impl AnimeSearchIdentity {
+    pub fn from_query(anilist_id: i64, mal_id: Option<i64>, query: &str) -> Self {
+        Self {
+            anilist_id,
+            mal_id,
+            title_english: Some(query.to_string()),
+            title_romaji: query.to_string(),
+            title_native: None,
+            synonyms: Vec::new(),
+            season_year: None,
+            expected_episodes: None,
+            format: None,
+        }
+    }
+
+    pub fn primary_query(&self) -> String {
+        self.title_english
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().to_string())
+            .unwrap_or_else(|| self.title_romaji.trim().to_string())
+    }
+
+    /// Deduplicated Latin-script aliases ordered by specificity for HTML/API search endpoints.
+    pub fn ordered_aliases(&self) -> Vec<String> {
+        let mut aliases: Vec<String> = Vec::new();
+        let mut push_alias = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+                return;
+            }
+            if !aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+                aliases.push(trimmed.to_string());
+            }
+        };
+
+        if let Some(ref eng) = self.title_english {
+            push_alias(eng);
+        }
+        push_alias(&self.title_romaji);
+        for syn in &self.synonyms {
+            push_alias(syn);
+        }
+        aliases
+    }
 }
 
 pub fn default_providers() -> Vec<ProviderOption> {
@@ -400,10 +524,15 @@ pub fn default_providers() -> Vec<ProviderOption> {
             subtitles: vec![SubtitleOption::default_english()],
             supports_sub: true,
             supports_dub: true,
+            is_verified: false,
+            verified_res: None,
+            referer: Some("https://zokoanime.video/".to_string()),
+            needs_hls_proxy: false,
+            embedded_sub: EmbeddedSubtitleKind::None,
         },
         ProviderOption {
             id: "hd1".to_string(),
-            name: "HD-1".to_string(),
+            name: "MegaPlay HD-1".to_string(),
             server_label: "HD-1".to_string(),
             master_url: None,
             qualities: vec![
@@ -414,25 +543,16 @@ pub fn default_providers() -> Vec<ProviderOption> {
             subtitles: vec![SubtitleOption::default_english()],
             supports_sub: true,
             supports_dub: true,
+            is_verified: false,
+            verified_res: None,
+            referer: Some("https://megaplay.buzz/".to_string()),
+            needs_hls_proxy: false,
+            embedded_sub: EmbeddedSubtitleKind::None,
         },
         ProviderOption {
-            id: "pahe".to_string(),
-            name: "AnimePahe".to_string(),
-            server_label: "AnimePahe".to_string(),
-            master_url: None,
-            qualities: vec![
-                QualityOption::simple("1080p BD", ""),
-                QualityOption::simple("720p BD", ""),
-                QualityOption::simple("480p BD", ""),
-            ],
-            subtitles: vec![SubtitleOption::default_english()],
-            supports_sub: true,
-            supports_dub: false,
-        },
-        ProviderOption {
-            id: "gogo".to_string(),
-            name: "GogoAnime".to_string(),
-            server_label: "GogoAnime".to_string(),
+            id: "animegg".to_string(),
+            name: "AnimeGG Direct".to_string(),
+            server_label: "AnimeGG".to_string(),
             master_url: None,
             qualities: vec![
                 QualityOption::simple("1080p", ""),
@@ -443,8 +563,21 @@ pub fn default_providers() -> Vec<ProviderOption> {
             subtitles: vec![SubtitleOption::default_english()],
             supports_sub: true,
             supports_dub: true,
+            is_verified: false,
+            verified_res: None,
+            referer: Some("https://www.animegg.org/".to_string()),
+            needs_hls_proxy: false,
+            embedded_sub: EmbeddedSubtitleKind::HardsubEn,
         },
     ]
+}
+
+/// Filter out providers that did not verify available playable streams for this episode & audio mode.
+pub fn filter_verified_providers(providers: Vec<ProviderOption>) -> Vec<ProviderOption> {
+    providers
+        .into_iter()
+        .filter(|p| p.is_verified && p.master_url.as_deref().is_some_and(|u| !u.is_empty()))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +594,7 @@ pub struct StreamInfo {
 }
 
 impl StreamInfo {
+    #[allow(dead_code)]
     pub fn fallback() -> Self {
         Self {
             master_url: None,
@@ -484,7 +618,13 @@ impl SubtitleOption {
             name: "English".to_string(),
             stream_label: "English".to_string(),
             url: String::new(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         }
+    }
+
+    pub fn is_stream_native(&self) -> bool {
+        self.source == SubtitleSource::StreamNative && !self.url.is_empty() && !self.is_none()
     }
 
     /// Extract a clean keyword suitable for ani-cli's ANI_CLI_SUB_LANG matching
@@ -572,6 +712,8 @@ impl SubtitleOption {
             name: "No subtitles".to_string(),
             stream_label: "Off".to_string(),
             url: String::new(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         }
     }
 
@@ -597,6 +739,48 @@ impl SubtitleOption {
     pub fn ensure_none_option_first(subtitles: &mut Vec<SubtitleOption>) {
         subtitles.retain(|s| !s.is_none());
         subtitles.insert(0, Self::none_option());
+    }
+
+    /// Select preferred subtitle index, falling back to English (then first track) if missing.
+    /// Returns `(selected_index, used_english_fallback)`.
+    pub fn select_index_with_english_fallback(
+        subtitles: &[SubtitleOption],
+        preferred: &str,
+    ) -> (usize, bool) {
+        let pref_lower = preferred.trim().to_ascii_lowercase();
+        if matches!(pref_lower.as_str(), "none" | "off" | "no" | "no subtitles") {
+            return (0, false);
+        }
+
+        if !pref_lower.is_empty() {
+            if let Some((idx, _)) = subtitles.iter().enumerate().find(|(_, s)| {
+                !s.is_none()
+                    && (s.name.to_lowercase().contains(&pref_lower)
+                        || s.code.to_lowercase().starts_with(&pref_lower)
+                        || s.lang_keyword().eq_ignore_ascii_case(&pref_lower)
+                        || s.stream_label.to_lowercase().contains(&pref_lower))
+            }) {
+                return (idx, false);
+            }
+        }
+
+        if let Some((eng_idx, _)) = subtitles.iter().enumerate().find(|(_, s)| {
+            !s.is_none()
+                && (s.code.to_ascii_lowercase().starts_with("en")
+                    || s.name.to_ascii_lowercase().contains("english")
+                    || s.lang_keyword().eq_ignore_ascii_case("english"))
+        }) {
+            let fell_back = !pref_lower.is_empty()
+                && !pref_lower.starts_with("en")
+                && !pref_lower.contains("english");
+            return (eng_idx, fell_back);
+        }
+
+        if let Some((first_idx, _)) = subtitles.iter().enumerate().find(|(_, s)| !s.is_none()) {
+            return (first_idx, false);
+        }
+
+        (0, false)
     }
 }
 
@@ -749,23 +933,71 @@ pub fn parse_m3u8_ladder(
     }
 }
 
-/// Parse actual available video resolutions from an HLS master playlist.
-pub fn parse_m3u8_qualities(master_url: &str, m3u8_content: &str) -> Vec<QualityOption> {
-    let ladder = parse_m3u8_ladder(master_url, m3u8_content, 0, 0, false, 0);
+/// Parse actual available video resolutions and explicit demuxed audio renditions from an HLS master playlist.
+pub fn parse_m3u8_qualities_for_mode(
+    master_url: &str,
+    m3u8_content: &str,
+    is_dub: bool,
+) -> Vec<QualityOption> {
+    let ladder = parse_m3u8_ladder(master_url, m3u8_content, 0, 0, is_dub, 0);
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for variant in ladder.video_variants {
-        if seen.insert(variant.label.clone()) {
-            result.push(QualityOption {
-                label: variant.label,
-                url: variant.url,
-                height: Some(variant.height),
-                tbr_kbps: Some(variant.tbr_kbps),
-                fps_x10: Some(variant.fps_x10),
-            });
+        if !seen.insert(variant.label.clone()) {
+            continue;
         }
+        let mut audio_urls = Vec::new();
+        let mut has_demuxed_audio = false;
+        if let Some(ref group) = variant.audio_group {
+            let mut matched: Vec<&ResolvedAudioVariant> = ladder
+                .audio_variants
+                .iter()
+                .filter(|a| a.group_id == *group && a.uri.is_some())
+                .collect();
+            if !matched.is_empty() {
+                has_demuxed_audio = true;
+                matched.sort_by_key(|a| {
+                    let is_eng = a.code.starts_with("eng") || a.code == "en";
+                    let is_jpn = a.code.starts_with("jpn") || a.code == "ja";
+                    if is_dub {
+                        if is_eng { 0 } else if is_jpn { 1 } else if a.is_default { 2 } else { 3 }
+                    } else if is_jpn {
+                        0
+                    } else if is_eng {
+                        1
+                    } else if a.is_default {
+                        2
+                    } else {
+                        3
+                    }
+                });
+                let mut seen_a = HashSet::new();
+                for a in matched {
+                    if let Some(ref uri) = a.uri {
+                        if seen_a.insert(uri.clone()) {
+                            audio_urls.push(uri.clone());
+                        }
+                    }
+                }
+            }
+        }
+        result.push(QualityOption {
+            label: variant.label,
+            url: variant.url,
+            height: Some(variant.height),
+            tbr_kbps: Some(variant.tbr_kbps),
+            fps_x10: Some(variant.fps_x10),
+            audio_urls,
+            has_demuxed_audio,
+            needs_hls_proxy: false,
+        });
     }
     result
+}
+
+/// Parse actual available video resolutions from an HLS master playlist.
+pub fn parse_m3u8_qualities(master_url: &str, m3u8_content: &str) -> Vec<QualityOption> {
+    parse_m3u8_qualities_for_mode(master_url, m3u8_content, false)
 }
 
 /// Prioritize audio tracks: Japanese original first, English dub second,
@@ -896,7 +1128,8 @@ pub async fn fetch_stream_info_with_mal(
     .await
 }
 
-/// Network-aware variant of `fetch_stream_info_with_mal` supporting IPv4 forcing and mode timeouts.
+/// Dynamically fetch verified stream info (qualities, subtitles, master URL, and strictly filtered
+/// verified providers) for a specific anime episode from a single search title.
 pub async fn fetch_stream_info_with_network(
     anilist_id: i64,
     mal_id_hint: Option<i64>,
@@ -906,95 +1139,1008 @@ pub async fn fetch_stream_info_with_network(
     force_ipv4: bool,
     timeout_secs: u64,
 ) -> StreamInfo {
-    let client = build_http_client(force_ipv4, timeout_secs);
+    let identity = AnimeSearchIdentity::from_query(anilist_id, mal_id_hint, query_title);
+    fetch_stream_info_with_identity(&identity, episode, is_dub, force_ipv4, timeout_secs).await
+}
 
-    // Run stream resolution and external multi-language subtitle fetching in parallel,
-    // bounding external subtitle scraping to 4s so stream detection never stalls.
-    let (stream_res, ext_subs_res) = tokio::join!(
-        resolve_primary_stream(&client, anilist_id, mal_id_hint, query_title, episode, is_dub),
-        tokio::time::timeout(
-            Duration::from_secs(4),
-            fetch_external_subtitles(&client, anilist_id, query_title, episode),
+/// Inspect segment 0 of an HLS playlist to verify the CDN is actually serving valid media bytes
+/// (not HTTP 403/404 or HTML) and detect disguised fake PNG/GIF/JPEG segment prefixes.
+/// Returns `(is_reachable, needs_hls_proxy)`.
+async fn probe_hls_segment_health(
+    client: &reqwest::Client,
+    playlist_url: &str,
+    referer: &str,
+) -> (bool, bool) {
+    if playlist_url.is_empty() {
+        return (false, false);
+    }
+    let Ok(resp) = client
+        .get(playlist_url)
+        .header("Referer", referer)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return (false, false);
+    };
+    if !resp.status().is_success() {
+        return (false, false);
+    }
+    let Ok(body) = resp.text().await else {
+        return (false, false);
+    };
+    if !body.contains("#EXTM3U") {
+        return (false, false);
+    }
+
+    let base_url = playlist_url.rfind('/').map(|i| &playlist_url[..i]).unwrap_or(playlist_url);
+    let mut first_target: Option<String> = None;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        first_target = Some(resolve_hls_uri(base_url, line));
+        break;
+    }
+    let Some(target_url) = first_target else {
+        return (false, false);
+    };
+
+    // If caller handed us a master playlist, recurse one level into the first variant.
+    let target_clean = target_url.split('?').next().unwrap_or(&target_url);
+    if target_clean.to_ascii_lowercase().ends_with(".m3u8") {
+        let Ok(v_resp) = client
+            .get(&target_url)
+            .header("Referer", referer)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        else {
+            return (false, false);
+        };
+        if !v_resp.status().is_success() {
+            return (false, false);
+        }
+        let Ok(v_body) = v_resp.text().await else {
+            return (false, false);
+        };
+        let v_base = target_url.rfind('/').map(|i| &target_url[..i]).unwrap_or(&target_url);
+        let seg0 = v_body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| resolve_hls_uri(v_base, l));
+        let Some(seg0_url) = seg0 else {
+            return (false, false);
+        };
+        return probe_segment_zero_bytes(client, &seg0_url, referer).await;
+    }
+
+    probe_segment_zero_bytes(client, &target_url, referer).await
+}
+
+async fn probe_segment_zero_bytes(
+    client: &reqwest::Client,
+    seg_url: &str,
+    referer: &str,
+) -> (bool, bool) {
+    let t0 = std::time::Instant::now();
+    let Ok(resp) = client
+        .get(seg_url)
+        .header("Referer", referer)
+        .header("Range", "bytes=0-65535")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return (false, false);
+    };
+    if !resp.status().is_success() {
+        return (false, false);
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return (false, false);
+    };
+    if bytes.is_empty() {
+        return (false, false);
+    }
+    let head_lower = String::from_utf8_lossy(&bytes[..bytes.len().min(64)]).to_ascii_lowercase();
+    if head_lower.contains("<html") || head_lower.contains("<!doctype") || head_lower.contains("error") {
+        return (false, false);
+    }
+    // Measure actual video CDN throughput (KiB/s) so throttled CDNs (e.g. 69 KiB/s) are
+    // demoted below fast mirrors even if their HTML metadata page scraped quickly.
+    if bytes.len() >= 16_384 {
+        let secs = t0.elapsed().as_secs_f64().max(0.015);
+        let kbps = ((bytes.len() as f64 / 1024.0) / secs).round() as u64;
+        if let Some(fam) = provider_family_from_referer(referer) {
+            record_provider_cdn_speed(fam, kbps);
+        }
+    }
+    let needs_proxy = crate::services::hls_proxy::detect_disguised_image_prefix(&bytes).is_some();
+    (true, needs_proxy)
+}
+
+fn slice_at_most_bytes(s: &str, start: usize, max_len: usize) -> &str {
+    let mut lo = start.min(s.len());
+    while lo < s.len() && !s.is_char_boundary(lo) {
+        lo += 1;
+    }
+    let mut hi = lo.saturating_add(max_len).min(s.len());
+    while hi > lo && !s.is_char_boundary(hi) {
+        hi -= 1;
+    }
+    &s[lo..hi]
+}
+
+fn parse_total_bytes_from_headers(headers: &reqwest::header::HeaderMap, status: reqwest::StatusCode) -> Option<u64> {
+    if let Some(cr) = headers.get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((_, total_str)) = cr.rsplit_once('/') {
+            if let Ok(total) = total_str.trim().parse::<u64>() {
+                return Some(total);
+            }
+        }
+    }
+    if status == reqwest::StatusCode::OK {
+        if let Some(cl) = headers.get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()) {
+            if let Ok(total) = cl.trim().parse::<u64>() {
+                return Some(total);
+            }
+        }
+    }
+    None
+}
+
+async fn verify_mp4_stream(
+    client: &reqwest::Client,
+    mp4_url: &str,
+    referer: &str,
+    min_total_bytes: u64,
+) -> bool {
+    if mp4_url.is_empty() {
+        return false;
+    }
+    if let Ok(resp) = client
+        .get(mp4_url)
+        .header("Referer", referer)
+        .header("Range", "bytes=0-63")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        let status = resp.status();
+        if status.is_success() {
+            if let Some(total) = parse_total_bytes_from_headers(resp.headers(), status) {
+                if total > 0 && total < min_total_bytes {
+                    return false;
+                }
+            }
+            if let Ok(bytes) = resp.bytes().await {
+                if bytes.len() >= 8 {
+                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(32)]).to_ascii_lowercase();
+                    if head.contains("<html") || head.contains("<!doctype") {
+                        return false;
+                    }
+                    let is_mp4_box = bytes.get(4..8) == Some(b"ftyp")
+                        || bytes.get(4..8) == Some(b"moov")
+                        || bytes.get(4..8) == Some(b"mdat")
+                        || bytes.starts_with(b"\x1a\x45\xdf\xa3");
+                    return is_mp4_box || min_total_bytes == 0;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+async fn verify_mp4_reachable(
+    client: &reqwest::Client,
+    mp4_url: &str,
+    referer: &str,
+) -> bool {
+    verify_mp4_stream(client, mp4_url, referer, 0).await
+}
+
+fn normalize_stream_dedup_key(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    without_query
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_ascii_lowercase()
+}
+
+fn m3u8_has_embedded_subtitles(m3u8_content: &str) -> bool {
+    m3u8_content.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("#EXT-X-MEDIA:")
+            && extract_hls_attr(trimmed, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("SUBTITLES"))
+    })
+}
+
+/// Rank providers for a desired subtitle language: when the user wants a non-English/non-Off
+/// track (e.g. Arabic), prioritize `Clean` raw-video streams ahead of `HardsubEn` streams.
+pub fn sort_providers_for_sub_lang(providers: &mut [ProviderOption], sub_lang_or_code: &str) {
+    let lower = sub_lang_or_code.trim().to_ascii_lowercase();
+    let wants_non_english = !lower.is_empty()
+        && lower != "none"
+        && lower != "off"
+        && !lower.starts_with("eng")
+        && lower != "en";
+    providers.sort_by_key(|p| {
+        let embed_penalty: u8 = if wants_non_english && p.embedded_sub.has_baked_english() {
+            1
+        } else {
+            0
+        };
+        (embed_penalty, provider_speed_sort_key(&p.id))
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProviderSpeedStats {
+    avg_ms: u64,
+    /// Measured real video segment CDN throughput in KiB/s (takes precedence over HTML scrape RTT).
+    cdn_kbps: Option<u64>,
+    consecutive_failures: u8,
+    last_fail_at: Option<std::time::Instant>,
+}
+
+fn provider_speed_table() -> &'static std::sync::Mutex<HashMap<String, ProviderSpeedStats>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ProviderSpeedStats>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn provider_family_key(id: &str) -> &'static str {
+    if id.starts_with("megaplay") {
+        "megaplay"
+    } else if id.starts_with("vidmoly") || id.contains("9anime") {
+        "9anime"
+    } else if id.starts_with("hd") || id.contains("hianime") {
+        "hianime"
+    } else if id.starts_with("zoko") {
+        "zoko"
+    } else if id.starts_with("animeheaven") {
+        "animeheaven"
+    } else if id.starts_with("animegg") {
+        "animegg"
+    } else {
+        "other"
+    }
+}
+
+fn provider_family_from_referer(referer: &str) -> Option<&'static str> {
+    let r = referer.to_ascii_lowercase();
+    if r.contains("megaplay") {
+        Some("megaplay")
+    } else if r.contains("zokoanime") {
+        Some("zoko")
+    } else if r.contains("vidmoly") || r.contains("9anime") {
+        Some("9anime")
+    } else if r.contains("hianime") {
+        Some("hianime")
+    } else if r.contains("animeheaven") {
+        Some("animeheaven")
+    } else if r.contains("animegg") {
+        Some("animegg")
+    } else {
+        None
+    }
+}
+
+/// Record real video segment CDN throughput (KiB/s) measured during health probing or playback.
+pub fn record_provider_cdn_speed(family: &str, kbps: u64) {
+    if let Ok(mut map) = provider_speed_table().lock() {
+        let clamped = kbps.clamp(1, 100_000);
+        let entry = map.entry(family.to_string()).or_insert(ProviderSpeedStats {
+            avg_ms: 1500,
+            cdn_kbps: Some(clamped),
+            consecutive_failures: 0,
+            last_fail_at: None,
+        });
+        entry.cdn_kbps = Some(match entry.cdn_kbps {
+            Some(prev) => (prev * 2 + clamped) / 3,
+            None => clamped,
+        });
+    }
+}
+
+/// Record a provider probe outcome (milliseconds on success, or failure) so Solus avoids stalling
+/// on repeatedly dead mirrors without letting slow-CDN HTML scrapers outrank fast video CDNs.
+pub fn record_provider_probe_result(family: &str, elapsed_ms: u64, succeeded: bool) {
+    if let Ok(mut map) = provider_speed_table().lock() {
+        let entry = map.entry(family.to_string()).or_insert(ProviderSpeedStats {
+            avg_ms: elapsed_ms.clamp(100, 10_000),
+            cdn_kbps: None,
+            consecutive_failures: 0,
+            last_fail_at: None,
+        });
+        if succeeded {
+            entry.avg_ms = ((entry.avg_ms * 3) + elapsed_ms.clamp(50, 10_000)) / 4;
+            entry.consecutive_failures = 0;
+            entry.last_fail_at = None;
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_fail_at = Some(std::time::Instant::now());
+        }
+    }
+}
+
+fn provider_in_cooldown(family: &str) -> bool {
+    provider_speed_table()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(family).copied())
+        .is_some_and(|st| {
+            st.consecutive_failures >= 3
+                && st
+                    .last_fail_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(75))
+        })
+}
+
+/// Sort key combining real video CDN throughput tier with clean-stream quality priority.
+/// Fast CDNs (>=500 KiB/s) preserve natural quality order (MegaPlay > Vidmoly > AnimeHeaven > Zoko),
+/// whereas throttled CDNs (<250 KiB/s, e.g. 69 KiB/s) are automatically demoted below healthy mirrors.
+pub fn provider_speed_sort_key(id: &str) -> (u8, u64, u8) {
+    let family = provider_family_key(id);
+    let base = provider_rank_priority(id);
+    if let Ok(map) = provider_speed_table().lock() {
+        if let Some(st) = map.get(family) {
+            if st.consecutive_failures >= 3 {
+                return (3, st.consecutive_failures as u64, base);
+            }
+            if let Some(kbps) = st.cdn_kbps {
+                let tier = if kbps >= 500 {
+                    0 // Fast CDN
+                } else if kbps >= 250 {
+                    1 // Moderate CDN
+                } else {
+                    2 // Throttled CDN (demote below healthy mirrors)
+                };
+                return (tier, base as u64, base);
+            }
+        }
+    }
+    (0, base as u64, base)
+}
+
+fn provider_rank_priority(id: &str) -> u8 {
+    match id {
+        "megaplay_mal" | "hd1" => 0,
+        "vidmoly" => 1,
+        "animeheaven" => 2,
+        "animegg" => 3,
+        "zoko" => 4,
+        "megaplay_hsub" => 5,
+        "hd2" => 6,
+        _ => 7,
+    }
+}
+
+#[derive(Default)]
+struct ProgressiveProbeAccumulator {
+    zoko_res: Option<StreamInfo>,
+    zoko_dub: bool,
+    zoko_proxy: bool,
+    zoko_hsub: bool,
+    combined_hls_provs: Vec<(StreamInfo, ProviderOption)>,
+    animeheaven_prov: Option<ProviderOption>,
+    animegg_prov: Option<ProviderOption>,
+    ext_subs: Vec<SubtitleOption>,
+}
+
+impl ProgressiveProbeAccumulator {
+    fn assemble_snapshot(
+        &self,
+        identity: &AnimeSearchIdentity,
+        episode: u32,
+        is_dub: bool,
+        verified_subs_override: Option<Vec<SubtitleOption>>,
+    ) -> StreamInfo {
+        let mut info = if let Some((best_hls, _)) = self.combined_hls_provs.first() {
+            let mut cloned = best_hls.clone();
+            cloned.dub_available = cloned.dub_available || self.zoko_dub || is_dub;
+            cloned
+        } else if let Some(ref z_info) = self.zoko_res {
+            let mut cloned = z_info.clone();
+            cloned.dub_available = cloned.dub_available || self.zoko_dub || is_dub;
+            cloned
+        } else if let Some(ref ah) = self.animeheaven_prov {
+            StreamInfo {
+                master_url: ah.master_url.clone(),
+                qualities: ah.qualities.clone(),
+                subtitles: vec![SubtitleOption::default_english()],
+                audio_tracks: Vec::new(),
+                providers: Vec::new(),
+                dub_available: is_dub || ah.supports_dub,
+                ladder: None,
+            }
+        } else if let Some(ref agg) = self.animegg_prov {
+            StreamInfo {
+                master_url: agg.master_url.clone(),
+                qualities: agg.qualities.clone(),
+                subtitles: vec![SubtitleOption::default_english()],
+                audio_tracks: Vec::new(),
+                providers: Vec::new(),
+                dub_available: is_dub || agg.supports_dub,
+                ladder: None,
+            }
+        } else {
+            StreamInfo {
+                master_url: None,
+                qualities: Vec::new(),
+                subtitles: vec![SubtitleOption::default_english()],
+                audio_tracks: Vec::new(),
+                providers: Vec::new(),
+                dub_available: false,
+                ladder: None,
+            }
+        };
+
+        if let Some(ref mut ladder) = info.ladder {
+            ladder.anime_id = identity.anilist_id;
+            ladder.episode = episode;
+            ladder.is_dub = is_dub;
+        }
+
+        // Merge subtitles discovered across all resolved sources (StreamNative prioritized)
+        let mut existing_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, sub) in info.subtitles.iter().enumerate() {
+            existing_idx.insert(sub.code.clone(), idx);
+        }
+        let mut merge_sub = |sub: SubtitleOption| {
+            if sub.url.is_empty() {
+                return;
+            }
+            if let Some(&idx) = existing_idx.get(&sub.code) {
+                let slot = &mut info.subtitles[idx];
+                if slot.url.is_empty() {
+                    *slot = sub;
+                } else if slot.source != SubtitleSource::StreamNative
+                    && sub.source == SubtitleSource::StreamNative
+                {
+                    let old_url = slot.url.clone();
+                    let mut mirrors = sub.mirror_urls.clone();
+                    if !old_url.is_empty() && old_url != sub.url && !mirrors.contains(&old_url) {
+                        mirrors.push(old_url);
+                    }
+                    for m in &slot.mirror_urls {
+                        if m != &sub.url && !mirrors.contains(m) && mirrors.len() < 4 {
+                            mirrors.push(m.clone());
+                        }
+                    }
+                    *slot = sub;
+                    slot.mirror_urls = mirrors;
+                } else {
+                    if sub.url != slot.url
+                        && !slot.mirror_urls.contains(&sub.url)
+                        && slot.mirror_urls.len() < 4
+                    {
+                        slot.mirror_urls.push(sub.url);
+                    }
+                    for m in sub.mirror_urls {
+                        if m != slot.url && !slot.mirror_urls.contains(&m) && slot.mirror_urls.len() < 4
+                        {
+                            slot.mirror_urls.push(m);
+                        }
+                    }
+                }
+            } else {
+                let idx = info.subtitles.len();
+                existing_idx.insert(sub.code.clone(), idx);
+                info.subtitles.push(sub);
+            }
+        };
+        if let Some(ref z_info) = self.zoko_res {
+            for sub in &z_info.subtitles {
+                merge_sub(sub.clone());
+            }
+        }
+        for (hi_info, _) in &self.combined_hls_provs {
+            for sub in &hi_info.subtitles {
+                merge_sub(sub.clone());
+            }
+        }
+        for ext in &self.ext_subs {
+            merge_sub(ext.clone());
+        }
+
+        if let Some(verified_subs) = verified_subs_override {
+            info.subtitles = verified_subs;
+            SubtitleOption::ensure_none_option_first(&mut info.subtitles);
+        } else {
+            info.subtitles = crate::services::subsync::quick_prepare_stream_native_subtitles(&info.subtitles);
+        }
+
+        let mut all_subtitles = info.subtitles.clone();
+        SubtitleOption::ensure_none_option_first(&mut all_subtitles);
+        let dub_avail = info.dub_available
+            || (!self.combined_hls_provs.is_empty()
+                && self.combined_hls_provs.iter().any(|(_, p)| p.supports_dub))
+            || self.animeheaven_prov.as_ref().is_some_and(|p| p.supports_dub)
+            || self.animegg_prov.as_ref().is_some_and(|p| p.supports_dub);
+
+        let mut verified_providers: Vec<ProviderOption> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_stream_keys: HashSet<String> = HashSet::new();
+
+        if let Some(ref z_info) = self.zoko_res {
+            if let Some(ref m_url) = z_info.master_url {
+                if !m_url.is_empty() && !z_info.qualities.is_empty() {
+                    let best_res = z_info.qualities.first().map(|q| q.label.clone());
+                    verified_providers.push(ProviderOption {
+                        id: "zoko".to_string(),
+                        name: if self.zoko_hsub {
+                            "ZokoAnime (Hardsub)".to_string()
+                        } else {
+                            "ZokoAnime".to_string()
+                        },
+                        server_label: if self.zoko_proxy {
+                            "ZokoAnime Direct (Proxy)".to_string()
+                        } else {
+                            "ZokoAnime Direct".to_string()
+                        },
+                        master_url: Some(m_url.clone()),
+                        qualities: z_info.qualities.clone(),
+                        subtitles: if self.zoko_hsub {
+                            Vec::new()
+                        } else {
+                            all_subtitles.clone()
+                        },
+                        supports_sub: true,
+                        supports_dub: self.zoko_dub || dub_avail,
+                        is_verified: true,
+                        verified_res: best_res,
+                        referer: Some("https://zokoanime.video/".to_string()),
+                        needs_hls_proxy: self.zoko_proxy,
+                        embedded_sub: if self.zoko_hsub {
+                            EmbeddedSubtitleKind::HardsubEn
+                        } else {
+                            EmbeddedSubtitleKind::None
+                        },
+                    });
+                    seen_ids.insert("zoko".to_string());
+                    seen_stream_keys.insert(normalize_stream_dedup_key(m_url));
+                }
+            }
+        }
+
+        for (hi_info, hi_prov_ref) in &self.combined_hls_provs {
+            let mut hi_prov = hi_prov_ref.clone();
+            let Some(ref m_url) = hi_prov.master_url else {
+                continue;
+            };
+            if m_url.is_empty() {
+                continue;
+            }
+            let dedup_key = normalize_stream_dedup_key(m_url);
+            if !seen_ids.insert(hi_prov.id.clone()) || !seen_stream_keys.insert(dedup_key) {
+                continue;
+            }
+            if hi_prov.qualities.is_empty() {
+                hi_prov.qualities = hi_info.qualities.clone();
+            }
+            hi_prov.subtitles = if hi_prov.embedded_sub.has_baked_english() {
+                Vec::new()
+            } else {
+                all_subtitles.clone()
+            };
+            hi_prov.is_verified = true;
+            hi_prov.verified_res = hi_prov.qualities.first().map(|q| q.label.clone());
+            verified_providers.push(hi_prov);
+        }
+
+        if let Some(mut ah_prov) = self.animeheaven_prov.clone() {
+            if ah_prov.master_url.as_deref().is_some_and(|u| !u.is_empty())
+                && seen_ids.insert(ah_prov.id.clone())
+            {
+                ah_prov.subtitles = if ah_prov.embedded_sub.has_baked_english() {
+                    Vec::new()
+                } else {
+                    all_subtitles.clone()
+                };
+                ah_prov.is_verified = true;
+                verified_providers.push(ah_prov);
+            }
+        }
+
+        if let Some(mut agg_prov) = self.animegg_prov.clone() {
+            if agg_prov.master_url.as_deref().is_some_and(|u| !u.is_empty())
+                && seen_ids.insert(agg_prov.id.clone())
+            {
+                agg_prov.subtitles = if agg_prov.embedded_sub.has_baked_english() {
+                    Vec::new()
+                } else {
+                    all_subtitles.clone()
+                };
+                agg_prov.is_verified = true;
+                verified_providers.push(agg_prov);
+            }
+        }
+
+        if !verified_providers.is_empty()
+            && verified_providers.iter().all(|p| p.embedded_sub.has_baked_english())
+        {
+            info.subtitles = Vec::new();
+        }
+
+        verified_providers.sort_by_key(|p| provider_speed_sort_key(&p.id));
+        info.providers = filter_verified_providers(verified_providers);
+        info.dub_available = dub_avail;
+        info
+    }
+
+    fn collect_raw_subtitles(&self, identity: &AnimeSearchIdentity, episode: u32, is_dub: bool) -> Vec<SubtitleOption> {
+        let mut raw: Vec<SubtitleOption> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut push_sub = |sub: SubtitleOption| {
+            if sub.url.is_empty() {
+                return;
+            }
+            if let Some(&idx) = seen.get(&sub.code) {
+                let slot = &mut raw[idx];
+                if slot.source != SubtitleSource::StreamNative && sub.source == SubtitleSource::StreamNative {
+                    let old_url = slot.url.clone();
+                    let mut mirrors = sub.mirror_urls.clone();
+                    if !old_url.is_empty() && old_url != sub.url && !mirrors.contains(&old_url) {
+                        mirrors.push(old_url);
+                    }
+                    *slot = sub;
+                    slot.mirror_urls = mirrors;
+                } else if sub.url != slot.url
+                    && !slot.mirror_urls.contains(&sub.url)
+                    && slot.mirror_urls.len() < 4
+                {
+                    slot.mirror_urls.push(sub.url);
+                }
+            } else {
+                let idx = raw.len();
+                seen.insert(sub.code.clone(), idx);
+                raw.push(sub);
+            }
+        };
+        if let Some(ref z) = self.zoko_res {
+            for s in &z.subtitles {
+                push_sub(s.clone());
+            }
+        }
+        for (hi, _) in &self.combined_hls_provs {
+            for s in &hi.subtitles {
+                push_sub(s.clone());
+            }
+        }
+        for ext in &self.ext_subs {
+            push_sub(ext.clone());
+        }
+        let _ = (identity, episode, is_dub);
+        raw
+    }
+}
+
+enum ProbeBatch {
+    Zoko(Option<StreamInfo>, bool, bool, bool),
+    Hls(&'static str, Vec<(StreamInfo, ProviderOption)>),
+    AnimeHeaven(Option<ProviderOption>),
+    AnimeGg(Option<ProviderOption>),
+    ExternalSubs(Vec<SubtitleOption>),
+}
+
+/// Fastest-first progressive stream discovery across all independent verified providers.
+/// Fires every provider concurrently at `t = 0ms` (never blocking non-MAL sources on `fetch_mal_id`)
+/// and invokes `on_update(snapshot, still_probing)` the instant the first healthy provider resolves,
+/// then streams additional providers and finally 3-gate verified subtitles without freezing the UI.
+pub async fn fetch_stream_info_progressive<F>(
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+    force_ipv4: bool,
+    timeout_secs: u64,
+    mut on_update: F,
+) -> StreamInfo
+where
+    F: FnMut(StreamInfo, bool) + Send,
+{
+    // Allow multi-hop API providers (MegaPlay Direct / 9anime / HiAnime) up to 9–10s so fast CDNs
+    // are never prematurely aborted, while `StreamInfoPartial` still unlocks the UI in 1–2s!
+    let client = build_http_client(force_ipv4, timeout_secs.clamp(6, 10));
+    let probe_timeout = Duration::from_secs(timeout_secs.clamp(8, 10));
+    let query_title = identity.primary_query();
+    let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<ProbeBatch>(16);
+
+    // 1. MAL-based providers (Zoko + MegaPlay Direct): resolve MAL ID inside this branch only!
+    {
+        let c = client.clone();
+        let tx = batch_tx.clone();
+        let mal_opt = identity.mal_id;
+        let anilist_id = identity.anilist_id;
+        tokio::spawn(async move {
+            let resolved_mal = match mal_opt {
+                Some(mid) => Some(mid),
+                None => tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    fetch_mal_id(&c, anilist_id),
+                )
+                .await
+                .ok()
+                .flatten(),
+            };
+            let Some(mid) = resolved_mal else {
+                return;
+            };
+            let c_z = c.clone();
+            let tx_z = tx.clone();
+            let zoko_task = tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let z_timeout = if provider_in_cooldown("zoko") {
+                    Duration::from_secs(3)
+                } else {
+                    probe_timeout
+                };
+                let res = tokio::time::timeout(z_timeout, async {
+                    let (mut res, dub_avail) = tokio::join!(
+                        fetch_stream_for_mal_with_mode(&c_z, mid, episode, is_dub),
+                        check_mal_dub_available(&c_z, mid, episode)
+                    );
+                    if let Ok((ref mut z_info, used_hsub)) = res {
+                        let probe_url = z_info
+                            .qualities
+                            .first()
+                            .map(|q| q.url.as_str())
+                            .filter(|u| !u.is_empty())
+                            .or(z_info.master_url.as_deref())
+                            .unwrap_or("");
+                        let (ok, needs_proxy) =
+                            probe_hls_segment_health(&c_z, probe_url, "https://zokoanime.video/")
+                                .await;
+                        if !ok {
+                            return (None, dub_avail, false, false);
+                        }
+                        for q in &mut z_info.qualities {
+                            q.needs_hls_proxy = needs_proxy;
+                        }
+                        return (Some(z_info.clone()), dub_avail, needs_proxy, used_hsub);
+                    }
+                    (None, dub_avail, false, false)
+                })
+                .await
+                .unwrap_or((None, false, false, false));
+                record_provider_probe_result("zoko", t0.elapsed().as_millis() as u64, res.0.is_some());
+                let _ = tx_z.send(ProbeBatch::Zoko(res.0, res.1, res.2, res.3)).await;
+            });
+
+            let c_m = c.clone();
+            let tx_m = tx.clone();
+            let mp_task = tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let mp_timeout = if provider_in_cooldown("megaplay") {
+                    Duration::from_secs(3)
+                } else {
+                    probe_timeout
+                };
+                let provs = tokio::time::timeout(
+                    mp_timeout,
+                    fetch_megaplay_direct_providers(&c_m, mid, episode, is_dub),
+                )
+                .await
+                .unwrap_or_default();
+                record_provider_probe_result(
+                    "megaplay",
+                    t0.elapsed().as_millis() as u64,
+                    !provs.is_empty(),
+                );
+                let _ = tx_m.send(ProbeBatch::Hls("megaplay", provs)).await;
+            });
+            let _ = tokio::join!(zoko_task, mp_task);
+        });
+    }
+
+    // 2. 9anime / Vidmoly Direct (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("9anime") {
+                Duration::from_secs(3)
+            } else {
+                probe_timeout
+            };
+            let provs = tokio::time::timeout(
+                to,
+                fetch_9anime_and_vidmoly_providers(&c, &id, episode, is_dub),
+            )
+            .await
+            .unwrap_or_default();
+            record_provider_probe_result("9anime", t0.elapsed().as_millis() as u64, !provs.is_empty());
+            let _ = tx.send(ProbeBatch::Hls("9anime", provs)).await;
+        });
+    }
+
+    // 3. HiAnime.fm (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("hianime") {
+                Duration::from_secs(3)
+            } else {
+                probe_timeout
+            };
+            let provs = tokio::time::timeout(
+                to,
+                fetch_all_hianime_providers_identity(&c, &id, episode, is_dub),
+            )
+            .await
+            .unwrap_or_default();
+            record_provider_probe_result("hianime", t0.elapsed().as_millis() as u64, !provs.is_empty());
+            let _ = tx.send(ProbeBatch::Hls("hianime", provs)).await;
+        });
+    }
+
+    // 4. AnimeHeaven Direct (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("animeheaven") {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(5)
+            };
+            let prov = tokio::time::timeout(
+                to,
+                fetch_animeheaven_provider(&c, &id, episode, is_dub),
+            )
+            .await
+            .ok()
+            .flatten();
+            record_provider_probe_result("animeheaven", t0.elapsed().as_millis() as u64, prov.is_some());
+            let _ = tx.send(ProbeBatch::AnimeHeaven(prov)).await;
+        });
+    }
+
+    // 5. AnimeGG Direct (starts at t = 0ms)
+    {
+        let c = client.clone();
+        let id = identity.clone();
+        let tx = batch_tx.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let to = if provider_in_cooldown("animegg") {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(5)
+            };
+            let prov = tokio::time::timeout(
+                to,
+                fetch_animegg_provider(&c, &id, episode, is_dub),
+            )
+            .await
+            .ok()
+            .flatten();
+            record_provider_probe_result("animegg", t0.elapsed().as_millis() as u64, prov.is_some());
+            let _ = tx.send(ProbeBatch::AnimeGg(prov)).await;
+        });
+    }
+
+    // 6. External Subtitles (starts at t = 0ms, capped at 4.5s)
+    {
+        let c = client.clone();
+        let tx = batch_tx.clone();
+        let aid = identity.anilist_id;
+        let q = query_title.clone();
+        tokio::spawn(async move {
+            let subs = tokio::time::timeout(
+                Duration::from_millis(4500),
+                fetch_external_subtitles(&c, aid, &q, episode),
+            )
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(ProbeBatch::ExternalSubs(subs)).await;
+        });
+    }
+
+    drop(batch_tx);
+
+    let mut acc = ProgressiveProbeAccumulator::default();
+    let mut emitted_provider_count = 0usize;
+    let overall_provider_deadline =
+        tokio::time::Instant::now() + probe_timeout + Duration::from_secs(2);
+
+    loop {
+        match tokio::time::timeout_at(overall_provider_deadline, batch_rx.recv()).await {
+            Ok(Some(batch)) => {
+                let mut got_new_provider = false;
+                match batch {
+                    ProbeBatch::Zoko(z_res, z_dub, z_proxy, z_hsub) => {
+                        if z_res.is_some() {
+                            got_new_provider = true;
+                        }
+                        acc.zoko_res = z_res;
+                        acc.zoko_dub = z_dub;
+                        acc.zoko_proxy = z_proxy;
+                        acc.zoko_hsub = z_hsub;
+                    }
+                    ProbeBatch::Hls(_, provs) => {
+                        if !provs.is_empty() {
+                            got_new_provider = true;
+                            acc.combined_hls_provs.extend(provs);
+                        }
+                    }
+                    ProbeBatch::AnimeHeaven(prov) => {
+                        if prov.is_some() {
+                            got_new_provider = true;
+                            acc.animeheaven_prov = prov;
+                        }
+                    }
+                    ProbeBatch::AnimeGg(prov) => {
+                        if prov.is_some() {
+                            got_new_provider = true;
+                            acc.animegg_prov = prov;
+                        }
+                    }
+                    ProbeBatch::ExternalSubs(subs) => {
+                        acc.ext_subs = subs;
+                    }
+                }
+                if got_new_provider {
+                    let snap = acc.assemble_snapshot(identity, episode, is_dub, None);
+                    if !snap.providers.is_empty() && snap.providers.len() != emitted_provider_count {
+                        emitted_provider_count = snap.providers.len();
+                        on_update(snap, true);
+                    }
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    // Emit all discovered providers immediately before running 3-gate subtitle pre-baking so the
+    // UI never waits on subtitle downloads to unlock provider/quality selection!
+    let raw_subs = acc.collect_raw_subtitles(identity, episode, is_dub);
+    if emitted_provider_count == 0 {
+        let pre_snap = acc.assemble_snapshot(identity, episode, is_dub, None);
+        if !pre_snap.providers.is_empty() {
+            on_update(pre_snap, !raw_subs.is_empty());
+        }
+    }
+
+    let verified_subs = if raw_subs.is_empty() {
+        Vec::new()
+    } else {
+        crate::services::subsync::verify_and_prebake_subtitles(
+            &client,
+            identity.anilist_id,
+            episode,
+            raw_subs,
         )
-    );
-    let ext_subs = ext_subs_res.unwrap_or_default();
+        .await
+    };
 
-    let mut info = stream_res.unwrap_or_else(StreamInfo::fallback);
-    if let Some(ref mut ladder) = info.ladder {
-        ladder.anime_id = anilist_id;
-        ladder.episode = episode;
-        ladder.is_dub = is_dub;
-    }
+    acc.assemble_snapshot(identity, episode, is_dub, Some(verified_subs))
+}
 
-    // Merge external community subtitles (OpenSubtitles) into the stream's subtitle list
-    let mut existing_codes: HashSet<String> = info.subtitles.iter().map(|s| s.code.clone()).collect();
-    for ext in ext_subs {
-        if !existing_codes.contains(&ext.code) {
-            existing_codes.insert(ext.code.clone());
-            info.subtitles.push(ext);
-        }
-    }
-
-    // Prioritize English, Arabic, Russian, and Bahasa Indonesia at the top of the track list,
-    // with "No subtitles" deterministically available as index 0.
-    prioritize_subtitles(&mut info.subtitles);
-    SubtitleOption::ensure_none_option_first(&mut info.subtitles);
-
-    // Populate provider-specific capabilities dynamically
-    let zoko_qualities = info.qualities.clone();
-    let mut all_subtitles = info.subtitles.clone();
-    SubtitleOption::ensure_none_option_first(&mut all_subtitles);
-    let dub_avail = info.dub_available;
-
-    for prov in &mut info.providers {
-        match prov.id.as_str() {
-            "zoko" => {
-                prov.master_url = info.master_url.clone();
-                prov.qualities = zoko_qualities.clone();
-                prov.subtitles = all_subtitles.clone();
-                prov.supports_sub = true;
-                prov.supports_dub = dub_avail;
-                prov.server_label = "ZokoAnime".to_string();
-            }
-            "hd1" => {
-                prov.qualities = vec![
-                    QualityOption::simple("1080p", ""),
-                    QualityOption::simple("720p", ""),
-                    QualityOption::simple("480p", ""),
-                ];
-                prov.subtitles = all_subtitles.clone();
-                prov.supports_sub = true;
-                prov.supports_dub = dub_avail;
-                prov.server_label = "HD-1".to_string();
-            }
-            "pahe" => {
-                prov.qualities = vec![
-                    QualityOption::simple("1080p BD", ""),
-                    QualityOption::simple("720p BD", ""),
-                    QualityOption::simple("480p BD", ""),
-                ];
-                prov.subtitles = all_subtitles.clone();
-                prov.supports_sub = true;
-                prov.supports_dub = false;
-                prov.server_label = "AnimePahe".to_string();
-            }
-            "gogo" => {
-                prov.qualities = vec![
-                    QualityOption::simple("1080p", ""),
-                    QualityOption::simple("720p", ""),
-                    QualityOption::simple("480p", ""),
-                    QualityOption::simple("360p", ""),
-                ];
-                prov.subtitles = all_subtitles.clone();
-                prov.supports_sub = true;
-                prov.supports_dub = dub_avail;
-                prov.server_label = "GogoAnime".to_string();
-            }
-            _ => {}
-        }
-    }
-
-    info
+/// Zero-prompt multi-alias stream discovery across independent verified providers:
+/// MegaPlay Direct MAL, Vidmoly Direct (9anime), AnimeHeaven Direct, AnimeGG Direct,
+/// ZokoAnime (sub/hsub), MegaPlay Hardsub, and HiAnime.fm.
+pub async fn fetch_stream_info_with_identity(
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+    force_ipv4: bool,
+    timeout_secs: u64,
+) -> StreamInfo {
+    fetch_stream_info_progressive(identity, episode, is_dub, force_ipv4, timeout_secs, |_, _| {})
+        .await
 }
 
 async fn check_mal_dub_available(client: &reqwest::Client, mal_id: i64, episode: u32) -> bool {
@@ -1007,6 +2153,804 @@ async fn check_mal_dub_available(client: &reqwest::Client, mal_id: i64, episode:
     false
 }
 
+/// Probe all working HiAnime server embeds using ordered multi-alias search on `hianime.fm`.
+async fn fetch_all_hianime_providers_identity(
+    client: &reqwest::Client,
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+) -> Vec<(StreamInfo, ProviderOption)> {
+    let aliases = identity.ordered_aliases();
+    let mut anime_id: Option<String> = None;
+    for alias in aliases.iter().take(3) {
+        let Ok(search_resp) = client
+            .get(format!("https://hianime.fm/search?keyword={}", urlencoding::encode(alias)))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if let Ok(search_html) = search_resp.text().await {
+            if let Some(aid) = extract_best_anime_id_scored(&search_html, identity) {
+                anime_id = Some(aid);
+                break;
+            }
+        }
+    }
+    let Some(anime_id) = anime_id else {
+        return Vec::new();
+    };
+
+    let Ok(ep_resp) = client
+        .get(format!("https://hianime.fm/api/theme/episode/list/{}", anime_id))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(ep_json) = ep_resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let ep_html = ep_json.get("html").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(ep_id) = extract_episode_id_strict(ep_html, episode) else {
+        return Vec::new();
+    };
+
+    let Ok(srv_resp) = client
+        .get(format!("https://hianime.fm/api/theme/episode/servers?episodeId={}", ep_id))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(srv_json) = srv_resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let srv_html = srv_json.get("html").and_then(|v| v.as_str()).unwrap_or("");
+    let has_dub_srv = srv_html.contains("data-type=\"dub\"");
+    let has_sub_srv = srv_html.contains("data-type=\"sub\"") || srv_html.contains("data-type=\"hsub\"");
+
+    let mut embeds: Vec<(String, String, String, EmbeddedSubtitleKind)> = Vec::new();
+    for block in srv_html.split("server-item") {
+        let is_hsub_blk = block.contains("data-type=\"hsub\"");
+        let is_matching_mode = if is_dub {
+            block.contains("data-type=\"dub\"")
+        } else {
+            block.contains("data-type=\"sub\"") || is_hsub_blk
+        };
+        if !is_matching_mode {
+            continue;
+        }
+        if let Some(hash_idx) = block.find("data-hash=\"") {
+            let after = &block[hash_idx + 11..];
+            if let Some(end_idx) = after.find('"') {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&after[..end_idx]) {
+                    if let Ok(url) = String::from_utf8(bytes) {
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            let label = if block.contains("ZokoAnime") {
+                                ("zoko", "ZokoAnime")
+                            } else if block.contains("HD-1") || url.contains("megaplay.buzz") {
+                                ("hd1", "MegaPlay HD-1")
+                            } else if block.contains("HD-2") {
+                                ("hd2", "MegaPlay HD-2")
+                            } else {
+                                ("hianime", "HiAnime Alt")
+                            };
+                            let embed_kind = if is_hsub_blk {
+                                EmbeddedSubtitleKind::HardsubEn
+                            } else {
+                                EmbeddedSubtitleKind::None
+                            };
+                            embeds.push((label.0.to_string(), label.1.to_string(), url, embed_kind));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let embed_futs = embeds.into_iter().map(|(pid, pname, embed_url, embed_kind)| {
+        let client = client.clone();
+        async move {
+            let resp = client
+                .get(&embed_url)
+                .header("Referer", "https://hianime.fm/")
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+                .ok()?;
+            let html = resp.text().await.ok()?;
+            let (mut st_info, referer_hdr) = if embed_url.contains("megaplay.buzz") {
+                let info = parse_megaplay_embed(&client, &embed_url, &html, is_dub).await.ok()?;
+                (info, "https://megaplay.buzz/".to_string())
+            } else {
+                let info = parse_stream_embed(&client, &html, is_dub).await.ok()?;
+                (info, "https://zokoanime.video/".to_string())
+            };
+            if st_info.master_url.as_deref().is_some_and(|u| !u.is_empty())
+                && !st_info.qualities.is_empty()
+            {
+                let probe_url = st_info
+                    .qualities
+                    .first()
+                    .map(|q| q.url.as_str())
+                    .filter(|u| !u.is_empty())
+                    .or(st_info.master_url.as_deref())
+                    .unwrap_or("");
+                let (ok, needs_proxy) = probe_hls_segment_health(&client, probe_url, &referer_hdr).await;
+                if !ok {
+                    return None;
+                }
+                for q in &mut st_info.qualities {
+                    q.needs_hls_proxy = needs_proxy;
+                }
+                st_info.dub_available = st_info.dub_available || has_dub_srv;
+                let best_res = st_info.qualities.first().map(|q| q.label.clone());
+                let prov = ProviderOption {
+                    id: pid,
+                    name: pname.clone(),
+                    server_label: pname,
+                    master_url: st_info.master_url.clone(),
+                    qualities: st_info.qualities.clone(),
+                    subtitles: if embed_kind.has_baked_english() {
+                        Vec::new()
+                    } else {
+                        st_info.subtitles.clone()
+                    },
+                    supports_sub: has_sub_srv,
+                    supports_dub: has_dub_srv,
+                    is_verified: true,
+                    verified_res: best_res,
+                    referer: Some(referer_hdr),
+                    needs_hls_proxy: needs_proxy,
+                    embedded_sub: embed_kind,
+                };
+                return Some((st_info, prov));
+            }
+            None
+        }
+    });
+
+    futures_util::future::join_all(embed_futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Probe all working HiAnime server embeds for the exact episode & audio mode (`sub`/`dub`).
+async fn fetch_all_hianime_providers(
+    client: &reqwest::Client,
+    query: &str,
+    episode: u32,
+    is_dub: bool,
+) -> Vec<(StreamInfo, ProviderOption)> {
+    let identity = AnimeSearchIdentity::from_query(0, None, query);
+    fetch_all_hianime_providers_identity(client, &identity, episode, is_dub).await
+}
+
+/// Decrypt MegaPlay `enc` payload (AES-256-CBC with zero-padded UTF-8 key and IV).
+pub fn decrypt_megaplay_enc(enc_b64url: &str) -> Option<String> {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
+
+    let mut normalized = enc_b64url.trim().replace('-', "+").replace('_', "/");
+    let rem = normalized.len() % 4;
+    if rem != 0 {
+        normalized.push_str(&"===="[rem..]);
+    }
+    let mut buf = base64::engine::general_purpose::STANDARD.decode(&normalized).ok()?;
+
+    let mut key = [0u8; 32];
+    let raw_key = b"i?LMTAx0Q6,:}50U";
+    key[..raw_key.len()].copy_from_slice(raw_key);
+
+    let iv_slice = b"W0;27ToaUpl_P%'c";
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(iv_slice);
+
+    let pt = Aes256CbcDec::new(&key.into(), &iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .ok()?;
+    let json_str = std::str::from_utf8(pt).ok()?;
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    val.get("file")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|s| s.to_string())
+}
+
+async fn parse_megaplay_embed(
+    client: &reqwest::Client,
+    embed_url: &str,
+    html: &str,
+    is_dub: bool,
+) -> Result<StreamInfo, ()> {
+    let data_id = extract_attr_digits(html, "data-id=\"").ok_or(())?;
+    let api_url = format!("https://megaplay.buzz/stream/getSources?id={data_id}");
+    let resp = client
+        .get(&api_url)
+        .header("Referer", embed_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|_| ())?;
+    let json: serde_json::Value = resp.json().await.map_err(|_| ())?;
+
+    let master_url = json
+        .get("enc")
+        .and_then(|v| v.as_str())
+        .and_then(decrypt_megaplay_enc)
+        .or_else(|| {
+            json.pointer("/sources/file")
+                .or_else(|| json.pointer("/sources/0/file"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or(())?;
+
+    let subtitles = json
+        .get("tracks")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let mut opts = Vec::new();
+            let mut seen = HashSet::new();
+            for item in arr {
+                let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if !kind.is_empty()
+                    && !kind.eq_ignore_ascii_case("captions")
+                    && !kind.eq_ignore_ascii_case("subtitles")
+                {
+                    continue;
+                }
+                let src = item.get("file").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let label = item.get("label").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if src.is_empty() || label.eq_ignore_ascii_case("thumbnails") {
+                    continue;
+                }
+                let (code, name) = resolve_lang_meta(label, "");
+                if seen.insert(code.clone()) {
+                    opts.push(SubtitleOption {
+                        code,
+                        name: name.clone(),
+                        stream_label: if label.is_empty() { name } else { label.to_string() },
+                        url: src.to_string(),
+                        source: SubtitleSource::StreamNative,
+                        mirror_urls: Vec::new(),
+                    });
+                }
+            }
+            prioritize_subtitles(&mut opts);
+            opts
+        })
+        .unwrap_or_default();
+
+    let mut qualities = Vec::new();
+    let mut audio_tracks = Vec::new();
+    let mut ladder = None;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(m_resp) = client
+        .get(&master_url)
+        .header("Referer", "https://megaplay.buzz/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        if let Ok(text) = m_resp.text().await {
+            if text.contains("#EXTM3U") {
+                ladder = Some(parse_m3u8_ladder(&master_url, &text, 0, 0, is_dub, now_unix));
+                qualities = parse_m3u8_qualities_for_mode(&master_url, &text, is_dub);
+                audio_tracks = parse_m3u8_audio_tracks(&text);
+            }
+        }
+    }
+    if qualities.is_empty() {
+        qualities.push(QualityOption::simple("1080p", master_url.clone()));
+    }
+
+    Ok(StreamInfo {
+        master_url: Some(master_url),
+        qualities,
+        subtitles,
+        audio_tracks,
+        providers: Vec::new(),
+        dub_available: false,
+        ladder,
+    })
+}
+
+fn extract_attr_digits(html: &str, marker: &str) -> Option<String> {
+    let idx = html.find(marker)?;
+    let after = &html[idx + marker.len()..];
+    let end = after.find('"')?;
+    let val = &after[..end];
+    (!val.is_empty() && val.chars().all(|c| c.is_ascii_digit())).then(|| val.to_string())
+}
+
+/// Parse `{file: "...", label: "..."}` video entries from an AnimeGG `/embed/...` page.
+pub fn parse_animegg_video_sources(html: &str) -> Vec<QualityOption> {
+    let mut out = Vec::new();
+    let mut seen_res = HashSet::new();
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("/play/") {
+        let abs = pos + rel;
+        let quote_char = html[..abs]
+            .rfind(|c| c == '"' || c == '\'')
+            .map(|i| html.as_bytes()[i] as char)
+            .unwrap_or('"');
+        if let Some(end_rel) = html[abs..].find(quote_char) {
+            let file_path = &html[abs..abs + end_rel];
+            let full_url = if file_path.starts_with("http") {
+                file_path.to_string()
+            } else {
+                format!("https://www.animegg.org{file_path}")
+            };
+            let tail = slice_at_most_bytes(html, abs + end_rel, 120);
+            let label = tail
+                .find("label:")
+                .and_then(|li| {
+                    let after = tail[li + 6..].trim_start();
+                    let q = after.chars().next()?;
+                    if q == '"' || q == '\'' {
+                        after[1..].split(q).next().map(|s| s.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "1080p".to_string());
+            if seen_res.insert(label.clone()) {
+                out.push(QualityOption::simple(label, full_url));
+            }
+            pos = abs + end_rel;
+        } else {
+            break;
+        }
+    }
+    out.sort_by_key(|q| std::cmp::Reverse(parse_height_from_label(&q.label).unwrap_or(0)));
+    out
+}
+
+/// Score a candidate slug or series title against `AnimeSearchIdentity` aliases while strictly
+/// rejecting unrelated OVAs, movies, spin-offs, or sequels when searching for a base TV series.
+pub fn score_candidate_title(candidate: &str, identity: &AnimeSearchIdentity) -> i32 {
+    let norm = |s: &str| -> String {
+        s.to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+            .collect()
+    };
+
+    let cand_clean = candidate
+        .trim()
+        .trim_start_matches("/series/")
+        .trim_end_matches('/')
+        .replace('-', " ");
+    let cand_norm = norm(&cand_clean);
+    let cand_words: Vec<&str> = cand_norm.split_whitespace().collect();
+    if cand_words.is_empty() {
+        return i32::MIN;
+    }
+
+    let aliases = identity.ordered_aliases();
+    let combined_aliases = aliases.join(" ").to_ascii_lowercase();
+    let wants_sequel = combined_aliases.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        matches!(
+            w,
+            "2" | "2nd" | "ii" | "iii" | "iv" | "3" | "3rd" | "cour" | "part" | "season"
+                | "final" | "re" | "root" | "shippuden" | "brotherhood"
+        )
+    });
+    let wants_spinoff = identity
+        .format
+        .as_deref()
+        .is_some_and(|f| matches!(f, "OVA" | "ONA" | "MOVIE" | "SPECIAL"))
+        || combined_aliases.contains("ova")
+        || combined_aliases.contains("movie")
+        || combined_aliases.contains("jack")
+        || combined_aliases.contains("pinto")
+        || combined_aliases.contains("special")
+        || combined_aliases.contains("mini");
+
+    let mut best_alias_score = i32::MIN / 2;
+    for alias in &aliases {
+        let a_norm = norm(alias);
+        let a_words: Vec<&str> = a_norm.split_whitespace().collect();
+        if a_words.is_empty() {
+            continue;
+        }
+        if cand_words == a_words {
+            best_alias_score = best_alias_score.max(120);
+            continue;
+        }
+        let mut matched = 0i32;
+        for w in &a_words {
+            if w.len() >= 2 && cand_words.iter().any(|cw| cw == w) {
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            continue;
+        }
+        let extra = (cand_words.len() as i32 - matched).max(0);
+        let missing = (a_words.len() as i32 - matched).max(0);
+        let score = matched * 15 - extra * 8 - missing * 6;
+        best_alias_score = best_alias_score.max(score);
+    }
+
+    if !wants_sequel
+        && cand_words.iter().any(|w| {
+            matches!(
+                *w,
+                "2" | "2nd" | "ii" | "iii" | "3" | "season" | "cour" | "part" | "re" | "ghoulre"
+            )
+        })
+    {
+        best_alias_score -= 45;
+    }
+    if !wants_spinoff
+        && cand_words.iter().any(|w| {
+            matches!(
+                *w,
+                "ova" | "movie" | "special" | "specials" | "jack" | "pinto" | "mini" | "recap" | "picture" | "drama"
+            )
+        })
+    {
+        best_alias_score -= 55;
+    }
+
+    best_alias_score
+}
+
+/// Probe AnimeGG directly for verified subbed/dubbed MP4 streams across multi-alias titles.
+async fn fetch_animegg_provider(
+    client: &reqwest::Client,
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+) -> Option<ProviderOption> {
+    let aliases = identity.ordered_aliases();
+    let mut best_slug: Option<(i32, String)> = None;
+
+    for alias in aliases.iter().take(3) {
+        let search_url = format!("https://www.animegg.org/search/?q={}", urlencoding::encode(alias));
+        let Ok(resp) = client.get(&search_url).timeout(Duration::from_secs(3)).send().await else {
+            continue;
+        };
+        let Ok(search_html) = resp.text().await else {
+            continue;
+        };
+        let mut scan_pos = 0usize;
+        while let Some(rel) = search_html[scan_pos..].find("href=\"/series/") {
+            let abs = scan_pos + rel + 6;
+            if let Some(end_rel) = search_html[abs..].find('"') {
+                let slug = &search_html[abs..abs + end_rel];
+                let score = score_candidate_title(slug, identity);
+                if best_slug.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                    best_slug = Some((score, slug.to_string()));
+                }
+                scan_pos = abs + end_rel;
+            } else {
+                break;
+            }
+        }
+        if best_slug.as_ref().is_some_and(|(s, _)| *s >= 25) {
+            break;
+        }
+    }
+
+    // Refuse weak / OVA-mismatched candidates rather than streaming the wrong anime
+    let (best_score, series_path) = best_slug?;
+    if best_score < 15 {
+        return None;
+    }
+    let series_slug = series_path.trim_start_matches("/series/").trim_end_matches('/');
+    let ep_page_url = format!("https://www.animegg.org/{series_slug}-episode-{episode}");
+    let ep_html = client
+        .get(&ep_page_url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+
+    let has_dub = ep_html.contains("dubbed") || ep_html.contains("#dubbed");
+    if is_dub && !has_dub {
+        return None;
+    }
+
+    // Collect /embed/<id> URLs, choosing dubbed slice when is_dub is requested
+    let target_slice = if is_dub {
+        ep_html
+            .find("id=\"dubbed\"")
+            .or_else(|| ep_html.find("Dubbed"))
+            .map(|i| &ep_html[i..])
+            .unwrap_or(&ep_html)
+    } else {
+        ep_html.as_str()
+    };
+
+    let embed_rel = target_slice.find("src=\"/embed/").and_then(|i| {
+        let after = &target_slice[i + 5..];
+        after.find('"').map(|e| after[..e].to_string())
+    })?;
+    let embed_url = format!("https://www.animegg.org{embed_rel}");
+    let embed_html = client
+        .get(&embed_url)
+        .header("Referer", &ep_page_url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+
+    let quals = parse_animegg_video_sources(&embed_html);
+    let best_url = quals.first().map(|q| q.url.clone())?;
+    if !verify_mp4_stream(client, &best_url, "https://www.animegg.org/", 512_000).await {
+        return None;
+    }
+    let best_res = quals.first().map(|q| q.label.clone());
+
+    Some(ProviderOption {
+        id: "animegg".to_string(),
+        name: "AnimeGG Direct".to_string(),
+        server_label: "AnimeGG".to_string(),
+        master_url: Some(best_url),
+        qualities: quals,
+        subtitles: Vec::new(),
+        supports_sub: true,
+        supports_dub: has_dub,
+        is_verified: true,
+        verified_res: best_res,
+        referer: Some("https://www.animegg.org/".to_string()),
+        needs_hls_proxy: false,
+        embedded_sub: if is_dub {
+            EmbeddedSubtitleKind::None
+        } else {
+            EmbeddedSubtitleKind::HardsubEn
+        },
+    })
+}
+
+/// Extract `(path, alt_title)` candidates from AnimeHeaven `search.php` HTML.
+pub fn parse_animeheaven_search_candidates(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("anime.php?") {
+        let abs = pos + rel;
+        let tail = slice_at_most_bytes(html, abs, 260);
+        let path_end = tail.find(|c| c == '\'' || c == '"' || c == ' ' || c == '>').unwrap_or(0);
+        if path_end > 10 {
+            let path = &tail[..path_end];
+            if let Some(alt_idx) = tail.find("alt='").or_else(|| tail.find("alt=\"")) {
+                let quote = tail.as_bytes()[alt_idx + 4] as char;
+                let after_alt = &tail[alt_idx + 5..];
+                if let Some(end_alt) = after_alt.find(quote) {
+                    let title = after_alt[..end_alt].trim().to_string();
+                    if !title.is_empty() && seen.insert(path.to_string()) {
+                        out.push((path.to_string(), title));
+                    }
+                }
+            }
+            pos = abs + path_end;
+        } else {
+            pos = abs + 10;
+        }
+    }
+    out
+}
+
+/// Extract the hex `key` parameter for a specific `episode` from an AnimeHeaven `anime.php` page.
+pub fn parse_animeheaven_episode_gate_key(html: &str, episode: u32) -> Option<String> {
+    let target_ep = episode.to_string();
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("gatea(") {
+        let abs = pos + rel + 6;
+        let tail = slice_at_most_bytes(html, abs, 320);
+        if let Some(q1) = tail.find('"').or_else(|| tail.find('\'')) {
+            let quote = tail.as_bytes()[q1] as char;
+            let after_q = &tail[q1 + 1..];
+            if let Some(q2) = after_q.find(quote) {
+                let hex_key = after_q[..q2].trim();
+                if let Some(w2_idx) = tail.find("watch2") {
+                    let after_w2 = &tail[w2_idx..];
+                    if let Some(gt) = after_w2.find('>') {
+                        let ep_slice = &after_w2[gt + 1..];
+                        if let Some(lt) = ep_slice.find('<') {
+                            if ep_slice[..lt].trim() == target_ep && !hex_key.is_empty() {
+                                return Some(hex_key.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = abs;
+    }
+    None
+}
+
+fn animeheaven_cdn_priority(url: &str) -> u8 {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("//co.animeheaven.") {
+        0
+    } else if lower.contains("//rk.animeheaven.") {
+        1
+    } else if lower.contains("//ci.animeheaven.") {
+        2
+    } else if lower.contains("//cx.animeheaven.") {
+        3
+    } else {
+        4
+    }
+}
+
+/// Extract playable `.mp4` `<source src='...'>` URLs from AnimeHeaven `gate.php` HTML,
+/// rejecting `ax.animeheaven.me` 3-second decoys, `&error` mirrors, and mismatched episode keys.
+pub fn parse_animeheaven_gate_videos_for_key(html: &str, expected_hex_key: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("<source") {
+        let abs = pos + rel;
+        let tail = slice_at_most_bytes(html, abs, 320);
+        if let Some(src_idx) = tail.find("src='").or_else(|| tail.find("src=\"")) {
+            let q = tail.as_bytes()[src_idx + 4] as char;
+            let after = &tail[src_idx + 5..];
+            if let Some(end) = after.find(q) {
+                let url = after[..end].trim().to_string();
+                let lower = url.to_ascii_lowercase();
+                let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+                let is_decoy = lower.contains("//ax.animeheaven.") || lower.contains("2c523c8cd9cc129bd13fc7407fa81220");
+                let is_error = lower.contains("&error");
+                let key_ok = expected_hex_key.is_none_or(|k| url.contains(k));
+                if is_http && !is_decoy && !is_error && key_ok && !candidates.contains(&url) {
+                    candidates.push(url);
+                }
+            }
+        }
+        pos = abs + 7;
+    }
+    candidates.sort_by_key(|u| animeheaven_cdn_priority(u));
+    candidates
+}
+
+/// Backwards-compatible wrapper for extracting AnimeHeaven MP4 candidates without explicit key check.
+pub fn parse_animeheaven_gate_videos(html: &str) -> Vec<String> {
+    parse_animeheaven_gate_videos_for_key(html, None)
+}
+
+/// Probe AnimeHeaven directly for independent direct MP4 streams.
+async fn fetch_animeheaven_provider(
+    client: &reqwest::Client,
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+) -> Option<ProviderOption> {
+    let aliases = identity.ordered_aliases();
+    let mut best_match: Option<(i32, String, bool)> = None;
+
+    for alias in aliases.iter().take(2) {
+        let search_url = format!("https://animeheaven.me/search.php?s={}", urlencoding::encode(alias));
+        let Ok(resp) = client
+            .get(&search_url)
+            .header("Referer", "https://animeheaven.me/")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(search_html) = resp.text().await else {
+            continue;
+        };
+        for (path, title) in parse_animeheaven_search_candidates(&search_html) {
+            let is_dub_entry = title.to_ascii_lowercase().contains("(dub)")
+                || title.to_ascii_lowercase().ends_with(" dub");
+            if is_dub != is_dub_entry && !title.to_ascii_lowercase().contains("dub") && is_dub {
+                continue;
+            }
+            let mut score = score_candidate_title(&title, identity);
+            if !is_dub && is_dub_entry {
+                score -= 60;
+            }
+            if best_match.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                best_match = Some((score, path, is_dub_entry));
+            }
+        }
+        if best_match.as_ref().is_some_and(|(s, _, _)| *s >= 25) {
+            break;
+        }
+    }
+
+    let (best_score, anime_path, supports_dub) = best_match?;
+    if best_score < 15 {
+        return None;
+    }
+
+    let page_url = format!("https://animeheaven.me/{anime_path}");
+    let page_html = client
+        .get(&page_url)
+        .header("Referer", "https://animeheaven.me/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let hex_key = parse_animeheaven_episode_gate_key(&page_html, episode)?;
+
+    let gate_html = client
+        .get("https://animeheaven.me/gate.php")
+        .header("Referer", &page_url)
+        .header("Cookie", format!("key={hex_key}"))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let mp4s = parse_animeheaven_gate_videos_for_key(&gate_html, Some(&hex_key));
+    let probe_futs = mp4s.into_iter().map(|candidate_url| {
+        let client = client.clone();
+        async move {
+            if verify_mp4_stream(&client, &candidate_url, "https://animeheaven.me/", 512_000).await {
+                Some(candidate_url)
+            } else {
+                None
+            }
+        }
+    });
+    let verified_mirrors: Vec<String> = futures_util::future::join_all(probe_futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    let best_url = verified_mirrors.first()?.clone();
+    let mut quals = Vec::new();
+    for (idx, m_url) in verified_mirrors.into_iter().take(3).enumerate() {
+        let label = if idx == 0 {
+            "1080p".to_string()
+        } else {
+            format!("1080p · Mirror {}", idx + 1)
+        };
+        quals.push(QualityOption::simple(label, m_url));
+    }
+
+    Some(ProviderOption {
+        id: "animeheaven".to_string(),
+        name: "AnimeHeaven Direct".to_string(),
+        server_label: "AnimeHeaven".to_string(),
+        master_url: Some(best_url),
+        qualities: quals,
+        subtitles: Vec::new(),
+        supports_sub: !supports_dub,
+        supports_dub,
+        is_verified: true,
+        verified_res: Some("1080p".to_string()),
+        referer: Some("https://animeheaven.me/".to_string()),
+        needs_hls_proxy: false,
+        embedded_sub: if is_dub || supports_dub {
+            EmbeddedSubtitleKind::None
+        } else {
+            EmbeddedSubtitleKind::HardsubEn
+        },
+    })
+}
+
+#[allow(dead_code)]
 async fn resolve_primary_stream(
     client: &reqwest::Client,
     anilist_id: i64,
@@ -1015,7 +2959,6 @@ async fn resolve_primary_stream(
     episode: u32,
     is_dub: bool,
 ) -> Option<StreamInfo> {
-    // 1. First attempt: use cached MAL ID or resolve via AniList GraphQL
     let mal_id = match mal_id_hint {
         Some(mid) => Some(mid),
         None => fetch_mal_id(client, anilist_id).await,
@@ -1032,15 +2975,8 @@ async fn resolve_primary_stream(
             }
         }
     }
-
-    // 2. Fallback attempt: resolve via HiAnime direct search
-    if let Ok(info) = fetch_stream_via_hianime(client, query_title, episode, is_dub).await {
-        if !info.subtitles.is_empty() || !info.qualities.is_empty() {
-            return Some(info);
-        }
-    }
-
-    None
+    let all = fetch_all_hianime_providers(client, query_title, episode, is_dub).await;
+    all.into_iter().next().map(|(i, _)| i)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1064,6 +3000,7 @@ struct AniZipMappingDetails {
 struct AniZipEpDetails {
     season_number: Option<u32>,
     episode_number: Option<u32>,
+    absolute_episode_number: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1084,12 +3021,193 @@ struct StremioSubtitleItem {
 struct OpenSubtitlesItem {
     #[serde(rename = "SubLanguageID")]
     sub_language_id: Option<String>,
+    #[serde(rename = "SeriesSeason")]
+    series_season: Option<String>,
     #[serde(rename = "SeriesEpisode")]
     series_episode: Option<String>,
+    #[serde(rename = "SeriesIMDBParent")]
+    series_imdb_parent: Option<String>,
+    #[serde(rename = "IDMovieImdb")]
+    id_movie_imdb: Option<String>,
+    #[serde(rename = "MovieName")]
+    movie_name: Option<String>,
+    #[serde(rename = "MovieReleaseName")]
+    movie_release_name: Option<String>,
     #[serde(rename = "SubFileName")]
     sub_file_name: Option<String>,
     #[serde(rename = "SubDownloadLink")]
     sub_download_link: Option<String>,
+    #[serde(rename = "SubDownloadsCnt")]
+    sub_downloads_cnt: Option<String>,
+    #[serde(rename = "SubFormat")]
+    sub_format: Option<String>,
+}
+
+/// Normalize an IMDb ID string (`"tt15483602"`, `"015483602"`, `"15483602"`) to canonical digits.
+pub fn normalize_imdb_digits(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("tt")
+        .trim_start_matches("TT")
+        .trim_start_matches('0');
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract an explicit season number from a subtitle filename (e.g. `S02E01`, `Season 2`, `2nd Season`).
+fn extract_explicit_season_from_filename(filename: &str) -> Option<u32> {
+    let lower = filename.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b's' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'e' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                    if let Ok(s) = lower[i + 1..j].parse::<u32>() {
+                        if (1..=30).contains(&s) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (needle, s) in [
+        ("season 1", 1), ("1st season", 1),
+        ("season 2", 2), ("2nd season", 2),
+        ("season 3", 3), ("3rd season", 3),
+        ("season 4", 4), ("4th season", 4),
+        ("season 5", 5), ("5th season", 5),
+    ] {
+        if lower.contains(needle) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Extract distinctive non-generic title tokens so shared anime phrases ("Reincarnated as a",
+/// "Tensei Shitara", "Season 2") never cross-match different series (e.g. Slime vs Sword).
+fn distinctive_title_tokens(title: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "a", "an", "of", "in", "on", "to", "as", "is", "are", "was", "my", "no", "wa",
+        "ga", "ni", "de", "wo", "to", "that", "time", "got", "i", "reincarnated", "tensei",
+        "shitara", "datta", "deshita", "season", "part", "cour", "2nd", "3rd", "4th", "ii",
+        "iii", "iv", "s1", "s2", "s3", "s4", "tv", "ova", "movie", "anime", "sub", "dub",
+        "world", "life", "another", "story", "chronicles",
+    ];
+    title
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3 && !w.chars().all(|c| c.is_ascii_digit()) && !STOP.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Strict Identity-Lock verifier for external OpenSubtitles items.
+/// Prevents cross-anime contamination (e.g. Slime S02E13 leaking into Sword S02E01) and wrong-season leaks.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_external_subtitle_candidate(
+    expected_imdb_digits: Option<&str>,
+    expected_season: u32,
+    expected_ep: u32,
+    expected_abs_ep: u32,
+    allowed_titles: &[String],
+    item_imdb_parent: Option<&str>,
+    item_imdb_movie: Option<&str>,
+    item_season: Option<&str>,
+    item_episode: Option<&str>,
+    item_movie_name: Option<&str>,
+    item_filename: &str,
+) -> bool {
+    let parent_digits = item_imdb_parent.and_then(normalize_imdb_digits);
+    let movie_digits = item_imdb_movie.and_then(normalize_imdb_digits);
+    let imdb_verified = match expected_imdb_digits {
+        Some(exp) => {
+            if let Some(ref p) = parent_digits {
+                if p != exp {
+                    // Explicit different parent series IMDb -> HARD REJECT (e.g. Slime != Sword)
+                    return false;
+                }
+                true
+            } else if let Some(ref m) = movie_digits {
+                m == exp
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+
+    // Season consistency check
+    let parsed_item_season = item_season
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&s| s > 0);
+    let filename_season = extract_explicit_season_from_filename(item_filename);
+    let item_ep_num = item_episode.and_then(|e| e.trim().parse::<u32>().ok());
+    let is_abs_match = expected_abs_ep != expected_ep
+        && (item_ep_num == Some(expected_abs_ep) || matches_episode(item_episode.unwrap_or(""), item_filename, expected_abs_ep));
+
+    if let Some(s) = parsed_item_season {
+        if s != expected_season && !(imdb_verified && is_abs_match) {
+            return false;
+        }
+    }
+    if let Some(fs) = filename_season {
+        if fs != expected_season && !(imdb_verified && is_abs_match) {
+            return false;
+        }
+    }
+
+    // Episode consistency check
+    let ep_matched = if expected_season >= 2 && expected_abs_ep != expected_ep {
+        let exact_s_e = matches_episode(item_episode.unwrap_or(""), item_filename, expected_ep)
+            && (parsed_item_season == Some(expected_season)
+                || filename_season == Some(expected_season)
+                || imdb_verified);
+        exact_s_e || (is_abs_match && (imdb_verified || parsed_item_season != Some(1)))
+    } else {
+        matches_episode(item_episode.unwrap_or(""), item_filename, expected_ep)
+    };
+    if !ep_matched {
+        return false;
+    }
+
+    // If IMDb parent matched strictly, identity is already cryptographically guaranteed
+    if imdb_verified {
+        return true;
+    }
+
+    // Otherwise require distinctive franchise title anchor overlap (blocks Slime vs Sword!)
+    let mut anchors: HashSet<String> = HashSet::new();
+    for t in allowed_titles {
+        for tok in distinctive_title_tokens(t) {
+            anchors.insert(tok);
+        }
+    }
+    if anchors.is_empty() {
+        return false;
+    }
+    let hay = format!(
+        "{} {}",
+        item_movie_name.unwrap_or(""),
+        item_filename
+    )
+    .to_ascii_lowercase();
+    let hay_tokens: HashSet<String> = hay
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_string())
+        .collect();
+
+    anchors.iter().any(|a| hay_tokens.contains(a))
 }
 
 /// Matches an episode number against SeriesEpisode tag or common anime fansub filename conventions.
@@ -1138,8 +3256,9 @@ pub fn matches_episode(series_ep: &str, filename: &str, target_ep: u32) -> bool 
     false
 }
 
-/// Fetch community multi-language subtitle tracks for an anime episode via AniZip mapping,
-/// Stremio OpenSubtitles v3 addon, and direct OpenSubtitles REST search across English and Romaji titles.
+/// Fetch verified community multi-language subtitle tracks via AniZip mapping,
+/// Stremio OpenSubtitles v3 (exact IMDb+Season+Episode), and IMDb-locked OpenSubtitles REST.
+/// Never allows cross-anime or wrong-season contamination and preserves up to 3 mirrors per language.
 pub async fn fetch_external_subtitles(
     client: &reqwest::Client,
     anilist_id: i64,
@@ -1154,54 +3273,53 @@ pub async fn fetch_external_subtitles(
         return Vec::new();
     };
 
-    let mut options = Vec::new();
-    let mut seen = HashSet::new();
-
-    // 1. Stremio OpenSubtitles v3 addon via IMDb ID (if available)
-    if let Some(imdb_id) = parsed.mappings.as_ref().and_then(|m| m.imdb_id.clone()).filter(|id| !id.is_empty()) {
-        let is_movie = parsed
-            .mappings
-            .as_ref()
-            .and_then(|m| m.media_type.as_deref())
-            .map(|t| t.eq_ignore_ascii_case("movie"))
-            .unwrap_or(false);
-
-        let query_url = if is_movie {
-            format!("https://opensubtitles-v3.strem.io/subtitles/movie/{}.json", imdb_id)
-        } else {
-            let ep_key = episode.to_string();
-            let (season, ep_num) = if let Some(ep_info) = parsed.episodes.get(&ep_key) {
-                (ep_info.season_number.unwrap_or(1), ep_info.episode_number.unwrap_or(episode))
-            } else {
-                (1, episode)
-            };
-            format!("https://opensubtitles-v3.strem.io/subtitles/series/{}:{}:{}.json", imdb_id, season, ep_num)
-        };
-
-        if let Ok(sub_resp) = client.get(&query_url).timeout(Duration::from_secs(4)).send().await {
-            if let Ok(sub_data) = sub_resp.json::<StremioSubtitlesPayload>().await {
-                for item in sub_data.subtitles {
-                    let Some(url) = item.url.filter(|u| !u.is_empty()) else {
-                        continue;
-                    };
-                    let lang = item.lang.as_deref().unwrap_or("eng");
-                    let label = item.subtitle_file_name.as_deref().unwrap_or(lang);
-                    let (code, name) = resolve_lang_meta(label, lang);
-
-                    if seen.insert(code.clone()) {
-                        options.push(SubtitleOption {
-                            code,
-                            name: name.clone(),
-                            stream_label: format!("{} [Auto-Synced]", name),
-                            url,
-                        });
-                    }
-                }
-            }
+    let mut options: Vec<SubtitleOption> = Vec::new();
+    let mut code_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut push_candidate = |code: String, name: String, url: String, source: SubtitleSource| {
+        if url.is_empty() {
+            return;
         }
+        if let Some(&idx) = code_to_idx.get(&code) {
+            let slot = &mut options[idx];
+            if slot.url != url && !slot.mirror_urls.contains(&url) && slot.mirror_urls.len() < 3 {
+                slot.mirror_urls.push(url);
+            }
+        } else {
+            let idx = options.len();
+            code_to_idx.insert(code.clone(), idx);
+            options.push(SubtitleOption {
+                code,
+                name: name.clone(),
+                stream_label: name,
+                url,
+                source,
+                mirror_urls: Vec::new(),
+            });
+        }
+    };
+
+    let mut mapped_season = 1u32;
+    let mut mapped_ep = episode;
+    let mut mapped_abs_ep = episode;
+    if let Some(ep_info) = parsed.episodes.get(&episode.to_string()) {
+        mapped_season = ep_info.season_number.unwrap_or(1);
+        mapped_ep = ep_info.episode_number.unwrap_or(episode);
+        mapped_abs_ep = ep_info.absolute_episode_number.unwrap_or(mapped_ep);
     }
 
-    // 2. OpenSubtitles REST search API for Arabic, Russian, Indonesian, and wider community fansubs
+    let imdb_id = parsed
+        .mappings
+        .as_ref()
+        .and_then(|m| m.imdb_id.clone())
+        .filter(|id| !id.is_empty());
+    let imdb_digits = imdb_id.as_deref().and_then(normalize_imdb_digits);
+    let is_movie = parsed
+        .mappings
+        .as_ref()
+        .and_then(|m| m.media_type.as_deref())
+        .map(|t| t.eq_ignore_ascii_case("movie"))
+        .unwrap_or(false);
+
     let mut search_titles = Vec::new();
     if !query_title.is_empty() {
         search_titles.push(query_title.to_string());
@@ -1217,15 +3335,49 @@ pub async fn fetch_external_subtitles(
         }
     }
 
+    // 1. Stremio OpenSubtitles v3 addon via exact IMDb + Season + Episode (clean UTF-8 .srt!)
+    if let Some(ref imdb_id_str) = imdb_id {
+        let query_url = if is_movie {
+            format!("https://opensubtitles-v3.strem.io/subtitles/movie/{}.json", imdb_id_str)
+        } else {
+            format!(
+                "https://opensubtitles-v3.strem.io/subtitles/series/{}:{}:{}.json",
+                imdb_id_str, mapped_season, mapped_ep
+            )
+        };
+
+        if let Ok(sub_resp) = client.get(&query_url).timeout(Duration::from_secs(4)).send().await {
+            if let Ok(sub_data) = sub_resp.json::<StremioSubtitlesPayload>().await {
+                for item in sub_data.subtitles {
+                    let Some(url) = item.url.filter(|u| !u.is_empty()) else {
+                        continue;
+                    };
+                    let lang = item.lang.as_deref().unwrap_or("eng");
+                    let label = item.subtitle_file_name.as_deref().unwrap_or(lang);
+                    let (code, name) = resolve_lang_meta(label, lang);
+                    push_candidate(code, name, url, SubtitleSource::ImdbExact);
+                }
+            }
+        }
+    }
+
+    // 2. OpenSubtitles REST API — STRICTLY IMDb + Season + Episode locked (zero fuzzy text guessing!)
     let mut query_urls = Vec::new();
-    for title in &search_titles {
-        for lang_filter in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-ind", ""] {
-            let query_path = if lang_filter.is_empty() {
-                format!("https://rest.opensubtitles.org/search/query-{}", urlencoding::encode(title))
-            } else {
-                format!("https://rest.opensubtitles.org/search/{}/query-{}", lang_filter, urlencoding::encode(title))
-            };
-            query_urls.push(query_path);
+    if let Some(ref digits) = imdb_digits {
+        if is_movie {
+            query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}"));
+            for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-ind"] {
+                query_urls.push(format!("https://rest.opensubtitles.org/search/imdbid-{digits}/{lf}"));
+            }
+        } else {
+            query_urls.push(format!(
+                "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}"
+            ));
+            for lf in ["sublanguageid-ara", "sublanguageid-rus", "sublanguageid-spa", "sublanguageid-fra", "sublanguageid-ind"] {
+                query_urls.push(format!(
+                    "https://rest.opensubtitles.org/search/episode-{mapped_ep}/imdbid-{digits}/season-{mapped_season}/{lf}"
+                ));
+            }
         }
     }
 
@@ -1246,28 +3398,73 @@ pub async fn fetch_external_subtitles(
         }
     });
 
-    for items in futures_util::future::join_all(search_futs).await {
-        for it in items {
-            let sep = it.series_episode.as_deref().unwrap_or("");
-            let fn_str = it.sub_file_name.as_deref().unwrap_or("");
-            let Some(dl_url) = it.sub_download_link.filter(|u| !u.is_empty()) else {
-                continue;
-            };
+    let mut all_items: Vec<OpenSubtitlesItem> = futures_util::future::join_all(search_futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
-            if matches_episode(sep, fn_str, episode) {
-                let lang_id = it.sub_language_id.as_deref().unwrap_or("eng");
-                let (code, name) = resolve_lang_meta(fn_str, lang_id);
+    // Rank highest-downloaded and cleanest formats (.srt/.vtt before heavy .ass) first
+    all_items.sort_by_key(|it| {
+        let fmt_bonus: i64 = match it.sub_format.as_deref().unwrap_or("") {
+            "srt" | "vtt" => 10_000,
+            _ => 0,
+        };
+        let dl_cnt = it
+            .sub_downloads_cnt
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        std::cmp::Reverse(dl_cnt + fmt_bonus)
+    });
 
-                if seen.insert(code.clone()) {
-                    options.push(SubtitleOption {
-                        code,
-                        name: name.clone(),
-                        stream_label: format!("{} [Auto-Synced]", name),
-                        url: dl_url,
-                    });
-                }
-            }
+    let src_tier = if imdb_digits.is_some() {
+        SubtitleSource::ImdbExact
+    } else {
+        SubtitleSource::ExternalVerified
+    };
+
+    for it in all_items {
+        let fn_str = it.sub_file_name.as_deref().unwrap_or("");
+        let Some(dl_url) = it.sub_download_link.filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let ok = if is_movie {
+            imdb_digits.is_some()
+                || verify_external_subtitle_candidate(
+                    imdb_digits.as_deref(),
+                    1,
+                    1,
+                    1,
+                    &search_titles,
+                    it.series_imdb_parent.as_deref(),
+                    it.id_movie_imdb.as_deref(),
+                    Some("1"),
+                    Some("1"),
+                    it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
+                    fn_str,
+                )
+        } else {
+            verify_external_subtitle_candidate(
+                imdb_digits.as_deref(),
+                mapped_season,
+                mapped_ep,
+                mapped_abs_ep,
+                &search_titles,
+                it.series_imdb_parent.as_deref(),
+                it.id_movie_imdb.as_deref(),
+                it.series_season.as_deref(),
+                it.series_episode.as_deref(),
+                it.movie_name.as_deref().or(it.movie_release_name.as_deref()),
+                fn_str,
+            )
+        };
+        if !ok {
+            continue;
         }
+        let lang_id = it.sub_language_id.as_deref().unwrap_or("eng");
+        let (code, name) = resolve_lang_meta(fn_str, lang_id);
+        push_candidate(code, name, dl_url, src_tier);
     }
 
     prioritize_subtitles(&mut options);
@@ -1350,20 +3547,46 @@ async fn fetch_mal_id(client: &reqwest::Client, anilist_id: i64) -> Option<i64> 
     json.pointer("/data/Media/idMal")?.as_i64()
 }
 
-/// Fetch and parse stream info using MAL ID directly on ZokoAnime embed
+/// Fetch and parse stream info using MAL ID directly on ZokoAnime embed (`sub` -> `hsub` fallback),
+/// returning `(StreamInfo, used_hardsub_fallback)`.
+async fn fetch_stream_for_mal_with_mode(
+    client: &reqwest::Client,
+    mal_id: i64,
+    episode: u32,
+    is_dub: bool,
+) -> Result<(StreamInfo, bool), ()> {
+    let modes: &[(&str, bool)] = if is_dub {
+        &[("dub", false)]
+    } else {
+        &[("sub", false), ("hsub", true)]
+    };
+    for &(mode_str, is_hsub) in modes {
+        let url = format!("https://zokoanime.video/stream/mal/{}/{}/{}", mal_id, episode, mode_str);
+        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(4)).send().await {
+            if let Ok(html) = resp.text().await {
+                if let Ok(info) = parse_stream_embed(client, &html, is_dub).await {
+                    return Ok((info, is_hsub));
+                }
+            }
+        }
+    }
+    Err(())
+}
+
+#[allow(dead_code)]
+/// Fetch and parse stream info using MAL ID directly on ZokoAnime embed (`sub` -> `hsub` fallback).
 async fn fetch_stream_for_mal(
     client: &reqwest::Client,
     mal_id: i64,
     episode: u32,
     is_dub: bool,
 ) -> Result<StreamInfo, ()> {
-    let mode_str = if is_dub { "dub" } else { "sub" };
-    let url = format!("https://zokoanime.video/stream/mal/{}/{}/{}", mal_id, episode, mode_str);
-    let resp = client.get(&url).send().await.map_err(|_| ())?;
-    let html = resp.text().await.map_err(|_| ())?;
-    parse_stream_embed(client, &html).await
+    fetch_stream_for_mal_with_mode(client, mal_id, episode, is_dub)
+        .await
+        .map(|(info, _)| info)
 }
 
+#[allow(dead_code)]
 /// Fallback: search HiAnime, find episode ID and embed
 async fn fetch_stream_via_hianime(
     client: &reqwest::Client,
@@ -1371,39 +3594,15 @@ async fn fetch_stream_via_hianime(
     episode: u32,
     is_dub: bool,
 ) -> Result<StreamInfo, ()> {
-    // 1. Search anime slug
-    let search_url = format!("https://hianime.at/search?keyword={}", urlencoding::encode(query));
-    let resp = client.get(&search_url).send().await.map_err(|_| ())?;
-    let search_html = resp.text().await.map_err(|_| ())?;
-
-    let anime_id = extract_anime_id(&search_html).ok_or(())?;
-
-    // 2. Fetch episode list
-    let ep_url = format!("https://hianime.at/api/theme/episode/list/{}", anime_id);
-    let ep_resp = client.get(&ep_url).send().await.map_err(|_| ())?;
-    let ep_json: serde_json::Value = ep_resp.json().await.map_err(|_| ())?;
-    let ep_html = ep_json.get("html").and_then(|v| v.as_str()).unwrap_or("");
-
-    let ep_id = extract_episode_id(ep_html, episode).ok_or(())?;
-
-    // 3. Fetch servers
-    let srv_url = format!("https://hianime.at/api/theme/episode/servers?episodeId={}", ep_id);
-    let srv_resp = client.get(&srv_url).send().await.map_err(|_| ())?;
-    let srv_json: serde_json::Value = srv_resp.json().await.map_err(|_| ())?;
-    let srv_html = srv_json.get("html").and_then(|v| v.as_str()).unwrap_or("");
-    let has_dub = srv_html.contains("data-type=\"dub\"");
-
-    let embed_url = extract_zoko_embed_url(srv_html, is_dub).ok_or(())?;
-
-    // 4. Fetch embed HTML
-    let embed_resp = client.get(&embed_url).send().await.map_err(|_| ())?;
-    let embed_html = embed_resp.text().await.map_err(|_| ())?;
-    let mut info = parse_stream_embed(client, &embed_html).await?;
-    info.dub_available = info.dub_available || has_dub;
-    Ok(info)
+    let all = fetch_all_hianime_providers(client, query, episode, is_dub).await;
+    all.into_iter().next().map(|(i, _)| i).ok_or(())
 }
 
-async fn parse_stream_embed(client: &reqwest::Client, html: &str) -> Result<StreamInfo, ()> {
+async fn parse_stream_embed(
+    client: &reqwest::Client,
+    html: &str,
+    is_dub: bool,
+) -> Result<StreamInfo, ()> {
     let marker = "window.__P=\"";
     let start = html.find(marker).ok_or(())? + marker.len();
     let rest = &html[start..];
@@ -1427,8 +3626,8 @@ async fn parse_stream_embed(client: &reqwest::Client, html: &str) -> Result<Stre
     if let Some(ref m_url) = master_url {
         if let Ok(resp) = client.get(m_url).header("Referer", "https://zokoanime.video/").send().await {
             if let Ok(text) = resp.text().await {
-                let parsed_ladder = parse_m3u8_ladder(m_url, &text, 0, 0, false, now_unix);
-                qualities = parse_m3u8_qualities(m_url, &text);
+                let parsed_ladder = parse_m3u8_ladder(m_url, &text, 0, 0, is_dub, now_unix);
+                qualities = parse_m3u8_qualities_for_mode(m_url, &text, is_dub);
                 audio_tracks = parse_m3u8_audio_tracks(&text);
                 ladder = Some(parsed_ladder);
             }
@@ -1577,21 +3776,77 @@ pub fn resolve_lang_meta(label: &str, lang: &str) -> (String, String) {
     } else if l_lower.contains("slov") || lang_lower == "slv" || lang_lower == "slo" {
         ("slv".to_string(), "Slovenian (Slovenščina)".to_string())
     } else {
-        // Fallback: Never drop a valid subtitle track!
-        let code = if !lang_lower.is_empty() {
+        // Fallback: Never drop a valid subtitle track, but sanitize scraped anime filenames
+        // (e.g. "That Time I Got Reincarnated as a Slime...") so the language picker stays clean.
+        let code = if !lang_lower.is_empty() && lang_lower.len() <= 8 {
             lang_lower
         } else {
             let filtered: String = l_lower.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
             if filtered.is_empty() { "sub".to_string() } else { filtered }
         };
-        let display_name = if !label.is_empty() {
-            label.to_string()
-        } else if !lang.is_empty() {
-            lang.to_string()
+        let trimmed_label = label.trim();
+        let looks_like_episode_title = trimmed_label.len() > 26
+            && trimmed_label.split_whitespace().count() >= 4;
+        let display_name = if !trimmed_label.is_empty() && !looks_like_episode_title {
+            trimmed_label.to_string()
+        } else if !lang.trim().is_empty() && lang.trim().len() <= 16 {
+            lang.trim().to_string()
         } else {
-            "Subtitle Track".to_string()
+            "External Sub".to_string()
         };
         (code, display_name)
+    }
+}
+
+/// Normalize any user-facing language label or code into a standard 3-letter ISO-639-2 code
+/// suitable for `ffmpeg -metadata:s:s:0 language=...` track tagging in MKV/MP4 containers.
+pub fn iso639_2_for_lang(lang: &str) -> &'static str {
+    let lower = lang.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "und";
+    }
+    if lower.starts_with("en") || lower.contains("english") {
+        "eng"
+    } else if lower.starts_with("ar") || lower.contains("arab") || lang.contains("العربية") {
+        "ara"
+    } else if lower.starts_with("ru") || lower.contains("russ") || lang.contains("Русский") {
+        "rus"
+    } else if lower.starts_with("ja") || lower.starts_with("jp") || lower.contains("japan") {
+        "jpn"
+    } else if lower.starts_with("es") || lower.starts_with("sp") || lower.contains("span") || lower.contains("españ") {
+        "spa"
+    } else if lower.starts_with("fr") || lower.contains("fren") || lower.contains("franç") {
+        "fra"
+    } else if lower.starts_with("de") || lower.starts_with("ger") || lower.contains("germ") || lower.contains("deut") {
+        "deu"
+    } else if lower.starts_with("pt") || lower.starts_with("por") || lower.contains("portug") {
+        "por"
+    } else if lower.starts_with("id") || lower.starts_with("ind") || lower.contains("indon") {
+        "ind"
+    } else if lower.starts_with("it") || lower.contains("ital") {
+        "ita"
+    } else if lower.starts_with("tr") || lower.starts_with("tur") || lower.contains("turk") || lower.contains("türk") {
+        "tur"
+    } else if lower.starts_with("zh") || lower.starts_with("chi") || lower.starts_with("zho") || lower.contains("chin") {
+        "zho"
+    } else if lower.starts_with("vi") || lower.contains("viet") {
+        "vie"
+    } else if lower.starts_with("th") || lower.contains("thai") {
+        "tha"
+    } else if lower.starts_with("ko") || lower.contains("kore") {
+        "kor"
+    } else if lower.starts_with("pl") || lower.starts_with("pol") || lower.contains("poli") {
+        "pol"
+    } else if lower.starts_with("nl") || lower.starts_with("dut") || lower.starts_with("nld") || lower.contains("dutc") {
+        "nld"
+    } else if lower.starts_with("uk") || lower.contains("ukra") {
+        "ukr"
+    } else if lower.starts_with("he") || lower.contains("hebr") {
+        "heb"
+    } else if lower.starts_with("fa") || lower.starts_with("per") || lower.starts_with("fas") || lower.contains("pers") {
+        "fas"
+    } else {
+        "und"
     }
 }
 
@@ -1615,6 +3870,8 @@ fn map_subtitles(subs: &[serde_json::Value]) -> Vec<SubtitleOption> {
                 name: name.clone(),
                 stream_label: if !label.is_empty() { label.to_string() } else { name },
                 url: src.to_string(),
+                source: SubtitleSource::StreamNative,
+                mirror_urls: Vec::new(),
             });
         }
     }
@@ -1630,6 +3887,418 @@ fn map_subtitles(subs: &[serde_json::Value]) -> Vec<SubtitleOption> {
     prioritize_subtitles(&mut options);
 
     options
+}
+
+/// Score HiAnime search cards against `AnimeSearchIdentity` and return the strongest matching numeric anime ID.
+fn extract_best_anime_id_scored(html: &str, identity: &AnimeSearchIdentity) -> Option<String> {
+    let mut best: Option<(i32, String)> = None;
+    for part in html.split("film-name").skip(1) {
+        let slice = slice_at_most_bytes(part, 0, 500);
+        if let Some(href_idx) = slice.find("href=\"") {
+            let after = &slice[href_idx + 6..];
+            if let Some(end_idx) = after.find('"') {
+                let url = &after[..end_idx];
+                let slug = url.split('/').next_back().unwrap_or("");
+                if let Some(last_dash) = slug.rfind('-') {
+                    let id_part = &slug[last_dash + 1..];
+                    if id_part.chars().all(|c| c.is_ascii_digit()) && !id_part.is_empty() {
+                        let title = slice
+                            .find('>')
+                            .and_then(|gt| {
+                                let after_gt = &slice[gt + 1..];
+                                after_gt.find('<').map(|lt| after_gt[..lt].trim())
+                            })
+                            .unwrap_or(slug);
+                        let score = score_candidate_title(title, identity)
+                            .max(score_candidate_title(&slug[..last_dash], identity));
+                        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                            best = Some((score, id_part.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((score, id)) = best {
+        if score >= 5 {
+            return Some(id);
+        }
+    }
+    extract_anime_id(html)
+}
+
+/// Fast direct MAL-ID lookup on MegaPlay (`/sub` + `/hsub` or `/dub`) without scraping HiAnime search.
+async fn fetch_megaplay_direct_providers(
+    client: &reqwest::Client,
+    mal_id: i64,
+    episode: u32,
+    is_dub: bool,
+) -> Vec<(StreamInfo, ProviderOption)> {
+    let specs: Vec<(&str, &str, &str)> = if is_dub {
+        vec![("dub", "megaplay_mal", "MegaPlay Direct")]
+    } else {
+        vec![
+            ("sub", "megaplay_mal", "MegaPlay Direct"),
+            ("hsub", "megaplay_hsub", "MegaPlay (Hardsub)"),
+        ]
+    };
+
+    let futs = specs.into_iter().map(|(mode, pid, pname)| {
+        let client = client.clone();
+        async move {
+            let embed_url = format!("https://megaplay.buzz/stream/mal/{mal_id}/{episode}/{mode}");
+            let html = client
+                .get(&embed_url)
+                .header("Referer", "https://megaplay.buzz/")
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+                .ok()?
+                .text()
+                .await
+                .ok()?;
+            let mut st_info = parse_megaplay_embed(&client, &embed_url, &html, is_dub).await.ok()?;
+            let master = st_info.master_url.as_deref().filter(|u| !u.is_empty())?;
+            if st_info.qualities.is_empty() {
+                return None;
+            }
+            let probe_url = st_info
+                .qualities
+                .first()
+                .map(|q| q.url.as_str())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(master);
+            let (ok, needs_proxy) = probe_hls_segment_health(&client, probe_url, "https://megaplay.buzz/").await;
+            if !ok {
+                return None;
+            }
+            for q in &mut st_info.qualities {
+                q.needs_hls_proxy = needs_proxy;
+            }
+            let best_res = st_info.qualities.first().map(|q| q.label.clone());
+            let prov = ProviderOption {
+                id: pid.to_string(),
+                name: pname.to_string(),
+                server_label: pname.to_string(),
+                master_url: Some(master.to_string()),
+                qualities: st_info.qualities.clone(),
+                subtitles: if mode == "hsub" {
+                    Vec::new()
+                } else {
+                    st_info.subtitles.clone()
+                },
+                supports_sub: !is_dub,
+                supports_dub: is_dub,
+                is_verified: true,
+                verified_res: best_res,
+                referer: Some("https://megaplay.buzz/".to_string()),
+                needs_hls_proxy: needs_proxy,
+                embedded_sub: if mode == "hsub" {
+                    EmbeddedSubtitleKind::HardsubEn
+                } else {
+                    EmbeddedSubtitleKind::None
+                },
+            };
+            Some((st_info, prov))
+        }
+    });
+
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Decode base64 `<option value="...">Label</option>` player tabs from a `9anime.org.lv` episode page.
+pub fn parse_9anime_player_tabs(html: &str) -> Vec<(String, String)> {
+    let mut tabs = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("<option") {
+        let abs = pos + rel;
+        let tail = slice_at_most_bytes(html, abs, 900);
+        if let Some(val_idx) = tail.find("value=\"") {
+            let after_val = &tail[val_idx + 7..];
+            if let Some(end_val) = after_val.find('"') {
+                let raw_val = after_val[..end_val].trim();
+                let label = tail[val_idx + 7 + end_val..]
+                    .find('>')
+                    .and_then(|gt| {
+                        let after_gt = &tail[val_idx + 7 + end_val + gt + 1..];
+                        after_gt.find("</option>").map(|lt| after_gt[..lt].trim().to_string())
+                    })
+                    .unwrap_or_default();
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_val) {
+                    if let Ok(decoded) = String::from_utf8(bytes) {
+                        if let Some(src_idx) = decoded.find("src=\"")
+                            .or_else(|| decoded.find("src='"))
+                        {
+                            let q = decoded.as_bytes()[src_idx + 4] as char;
+                            let after_src = &decoded[src_idx + 5..];
+                            if let Some(end_src) = after_src.find(q) {
+                                let mut src = after_src[..end_src].trim().to_string();
+                                if src.starts_with("//") {
+                                    src = format!("https:{src}");
+                                }
+                                if src.starts_with("http://") || src.starts_with("https://") {
+                                    tabs.push((label, src));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = abs + 7;
+    }
+    tabs
+}
+
+/// Extract the direct HLS `master.m3u8` URL embedded in a `vidmoly.biz` / `vidmoly.net` embed page.
+pub fn parse_vidmoly_master_m3u8(html: &str) -> Option<String> {
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("master.m3u8") {
+        let abs = pos + rel;
+        let prefix = &html[..abs];
+        if let Some(http_idx) = prefix.rfind("https://").or_else(|| prefix.rfind("http://")) {
+            let after_http = &html[http_idx..];
+            let end_rel = after_http
+                .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r' | ')'))
+                .unwrap_or(after_http.len());
+            let candidate = after_http[..end_rel].trim();
+            if candidate.contains(".m3u8") {
+                return Some(candidate.to_string());
+            }
+        }
+        pos = abs + 11;
+    }
+    None
+}
+
+async fn resolve_vidmoly_provider(
+    client: &reqwest::Client,
+    embed_url: &str,
+    is_dub: bool,
+) -> Option<(StreamInfo, ProviderOption)> {
+    let embed_html = client
+        .get(embed_url)
+        .header("Referer", "https://9anime.org.lv/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let master_url = parse_vidmoly_master_m3u8(&embed_html)?;
+    let referer = if embed_url.contains("vidmoly.net") {
+        "https://vidmoly.net/"
+    } else {
+        "https://vidmoly.biz/"
+    };
+    let m3u8_text = client
+        .get(&master_url)
+        .header("Referer", referer)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    if !m3u8_text.contains("#EXTM3U") {
+        return None;
+    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let ladder = parse_m3u8_ladder(&master_url, &m3u8_text, 0, 0, is_dub, now_unix);
+    let mut qualities = parse_m3u8_qualities_for_mode(&master_url, &m3u8_text, is_dub);
+    if qualities.is_empty() {
+        qualities.push(QualityOption::simple("900p", master_url.clone()));
+    }
+    let probe_url = qualities
+        .first()
+        .map(|q| q.url.as_str())
+        .unwrap_or(&master_url);
+    let (ok, needs_proxy) = probe_hls_segment_health(client, probe_url, referer).await;
+    if !ok {
+        return None;
+    }
+    for q in &mut qualities {
+        q.needs_hls_proxy = needs_proxy;
+    }
+    let best_res = qualities.first().map(|q| q.label.clone());
+    let info = StreamInfo {
+        master_url: Some(master_url.clone()),
+        qualities: qualities.clone(),
+        subtitles: Vec::new(),
+        audio_tracks: parse_m3u8_audio_tracks(&m3u8_text),
+        providers: Vec::new(),
+        dub_available: is_dub,
+        ladder: Some(ladder),
+    };
+    let prov = ProviderOption {
+        id: "vidmoly".to_string(),
+        name: "Vidmoly Direct".to_string(),
+        server_label: "Vidmoly".to_string(),
+        master_url: Some(master_url),
+        qualities,
+        subtitles: Vec::new(),
+        supports_sub: !is_dub,
+        supports_dub: is_dub,
+        is_verified: true,
+        verified_res: best_res,
+        referer: Some(referer.to_string()),
+        needs_hls_proxy: needs_proxy,
+        embedded_sub: if is_dub {
+            EmbeddedSubtitleKind::None
+        } else {
+            EmbeddedSubtitleKind::HardsubEn
+        },
+    };
+    let _ = m3u8_has_embedded_subtitles(&m3u8_text);
+    Some((info, prov))
+}
+
+/// Probe `9anime.org.lv` to harvest clean `Vidmoly Direct` (`vmpx.online`/`vmget.online`)
+/// and fallback `HD-1`/`HD-2` MegaPlay streams.
+async fn fetch_9anime_and_vidmoly_providers(
+    client: &reqwest::Client,
+    identity: &AnimeSearchIdentity,
+    episode: u32,
+    is_dub: bool,
+) -> Vec<(StreamInfo, ProviderOption)> {
+    let aliases = identity.ordered_aliases();
+    let mut best_series: Option<(i32, String)> = None;
+
+    for alias in aliases.iter().take(2) {
+        let search_url = format!("https://9anime.org.lv/?s={}", urlencoding::encode(alias));
+        let Ok(resp) = client.get(&search_url).timeout(Duration::from_secs(4)).send().await else {
+            continue;
+        };
+        let Ok(html) = resp.text().await else {
+            continue;
+        };
+        let mut pos = 0usize;
+        while let Some(rel) = html[pos..].find("https://9anime.org.lv/anime/") {
+            let abs = pos + rel;
+            let rest = &html[abs..];
+            let end_rel = rest.find('"').unwrap_or(0);
+            if end_rel > 28 {
+                let series_url = &rest[..end_rel];
+                let slug = series_url
+                    .trim_start_matches("https://9anime.org.lv/anime/")
+                    .trim_end_matches('/');
+                let is_dub_slug = slug.ends_with("-dub");
+                if is_dub == is_dub_slug {
+                    let clean_slug = slug.trim_end_matches("-dub");
+                    let score = score_candidate_title(clean_slug, identity);
+                    if best_series.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                        best_series = Some((score, slug.to_string()));
+                    }
+                }
+                pos = abs + end_rel;
+            } else {
+                pos = abs + 28;
+            }
+        }
+        if best_series.as_ref().is_some_and(|(s, _)| *s >= 25) {
+            break;
+        }
+    }
+
+    let Some((best_score, series_slug)) = best_series else {
+        return Vec::new();
+    };
+    if best_score < 15 {
+        return Vec::new();
+    }
+
+    let ep_url = format!("https://9anime.org.lv/{series_slug}-episode-{episode}/");
+    let ep_html = match client.get(&ep_url).timeout(Duration::from_secs(4)).send().await {
+        Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+        _ => String::new(),
+    };
+    if ep_html.is_empty() {
+        return Vec::new();
+    }
+
+    let tabs = parse_9anime_player_tabs(&ep_html);
+    let futs = tabs.into_iter().map(|(label, src_url)| {
+        let client = client.clone();
+        async move {
+            if src_url.contains("vidmoly.") {
+                return resolve_vidmoly_provider(&client, &src_url, is_dub).await;
+            }
+            if src_url.contains("gogoanime.me.uk/newplayer.php") {
+                let sub_html = client
+                    .get(&src_url)
+                    .header("Referer", "https://9anime.org.lv/")
+                    .timeout(Duration::from_secs(4))
+                    .send()
+                    .await
+                    .ok()?
+                    .text()
+                    .await
+                    .ok()?;
+                let iframe_idx = sub_html.find("https://megaplay.buzz/")?;
+                let after = &sub_html[iframe_idx..];
+                let end_rel = after.find('"').or_else(|| after.find('\''))?;
+                let mp_url = &after[..end_rel];
+                let mp_html = client
+                    .get(mp_url)
+                    .header("Referer", "https://gogoanime.me.uk/")
+                    .timeout(Duration::from_secs(4))
+                    .send()
+                    .await
+                    .ok()?
+                    .text()
+                    .await
+                    .ok()?;
+                let mut st_info = parse_megaplay_embed(&client, mp_url, &mp_html, is_dub).await.ok()?;
+                let master = st_info.master_url.as_deref().filter(|u| !u.is_empty())?;
+                let probe_url = st_info.qualities.first().map(|q| q.url.as_str()).unwrap_or(master);
+                let (ok, needs_proxy) = probe_hls_segment_health(&client, probe_url, "https://megaplay.buzz/").await;
+                if !ok {
+                    return None;
+                }
+                for q in &mut st_info.qualities {
+                    q.needs_hls_proxy = needs_proxy;
+                }
+                let (pid, pname) = if label.eq_ignore_ascii_case("HD-2") {
+                    ("hd2", "MegaPlay HD-2")
+                } else {
+                    ("hd1", "MegaPlay HD-1")
+                };
+                let best_res = st_info.qualities.first().map(|q| q.label.clone());
+                let prov = ProviderOption {
+                    id: pid.to_string(),
+                    name: pname.to_string(),
+                    server_label: label,
+                    master_url: Some(master.to_string()),
+                    qualities: st_info.qualities.clone(),
+                    subtitles: st_info.subtitles.clone(),
+                    supports_sub: !is_dub,
+                    supports_dub: is_dub,
+                    is_verified: true,
+                    verified_res: best_res,
+                    referer: Some("https://megaplay.buzz/".to_string()),
+                    needs_hls_proxy: needs_proxy,
+                    embedded_sub: EmbeddedSubtitleKind::None,
+                };
+                return Some((st_info, prov));
+            }
+            None
+        }
+    });
+
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn extract_anime_id(html: &str) -> Option<String> {
@@ -1652,10 +4321,9 @@ fn extract_anime_id(html: &str) -> Option<String> {
     None
 }
 
-fn extract_episode_id(html: &str, ep_target: u32) -> Option<String> {
+/// Strict episode extraction — returns `None` if the requested episode does NOT exist on the provider.
+fn extract_episode_id_strict(html: &str, ep_target: u32) -> Option<String> {
     let target_str = format!("data-number=\"{}\"", ep_target);
-
-    // 1. Check each anchor tag in the episode list
     for item in html.split("<a ") {
         if item.contains(&target_str) {
             if let Some(id_idx) = item.find("data-id=\"") {
@@ -1669,28 +4337,15 @@ fn extract_episode_id(html: &str, ep_target: u32) -> Option<String> {
             }
         }
     }
-
-    // 2. Fallback: window after data-number
-    if let Some(idx) = html.find(&target_str) {
-        let snippet = &html[idx..html.len().min(idx + 150)];
-        if let Some(id_idx) = snippet.find("data-id=\"") {
-            let after = &snippet[id_idx + 9..];
-            if let Some(end_idx) = after.find('"') {
-                return Some(after[..end_idx].to_string());
-            }
-        }
-    }
-
-    // 3. Last fallback: any data-id
-    if let Some(id_idx) = html.find("data-id=\"") {
-        let after = &html[id_idx + 9..];
-        if let Some(end_idx) = after.find('"') {
-            return Some(after[..end_idx].to_string());
-        }
-    }
     None
 }
 
+#[cfg(test)]
+fn extract_episode_id(html: &str, ep_target: u32) -> Option<String> {
+    extract_episode_id_strict(html, ep_target)
+}
+
+#[allow(dead_code)]
 fn extract_zoko_embed_url(html: &str, is_dub: bool) -> Option<String> {
     let mode_attr = if is_dub { "data-type=\"dub\"" } else { "data-type=\"sub\"" };
     for server_block in html.split("server-item") {
@@ -1794,6 +4449,8 @@ mod tests {
             name: "Arabic (العربية)".to_string(),
             stream_label: "Arabic".to_string(),
             url: "https://example.com/ar.vtt".to_string(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         };
         assert_eq!(opt_ara.lang_keyword(), "Arabic");
 
@@ -1802,6 +4459,8 @@ mod tests {
             name: "Spanish (Latin America)".to_string(),
             stream_label: "Spanish (- Latin American)".to_string(),
             url: "https://example.com/es.vtt".to_string(),
+            source: SubtitleSource::StreamNative,
+            mirror_urls: Vec::new(),
         };
         assert_eq!(opt_spa.lang_keyword(), "Spanish");
     }
@@ -1813,6 +4472,19 @@ mod tests {
 
         let html2 = r##"<a data-id="9999" data-number="2" class="ssl-item" href="#">"##;
         assert_eq!(extract_episode_id(html2, 2), Some("9999".to_string()));
+        // Missing episodes MUST return None (no fallback to wrong episode!)
+        assert_eq!(extract_episode_id_strict(html2, 99), None);
+    }
+
+    #[test]
+    fn test_filter_verified_providers_removes_unavailable_sources() {
+        let mut raw = default_providers();
+        raw[0].master_url = Some("https://cdn.example.com/master.m3u8".into());
+        raw[0].is_verified = true;
+        // raw[1..4] have is_verified = false or master_url = None
+        let filtered = filter_verified_providers(raw);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "zoko");
     }
 
     #[test]
@@ -1839,12 +4511,12 @@ mod tests {
     #[test]
     fn test_prioritize_subtitles_orders_core_languages_first() {
         let mut subs = vec![
-            SubtitleOption { code: "spa".to_string(), name: "Spanish".to_string(), stream_label: "Spanish".to_string(), url: "spa.vtt".to_string() },
-            SubtitleOption { code: "rus".to_string(), name: "Russian".to_string(), stream_label: "Russian".to_string(), url: "rus.srt".to_string() },
-            SubtitleOption { code: "fre".to_string(), name: "French".to_string(), stream_label: "French".to_string(), url: "fre.vtt".to_string() },
-            SubtitleOption { code: "eng".to_string(), name: "English".to_string(), stream_label: "English".to_string(), url: "eng.vtt".to_string() },
-            SubtitleOption { code: "ind".to_string(), name: "Indonesian".to_string(), stream_label: "Indonesian".to_string(), url: "ind.srt".to_string() },
-            SubtitleOption { code: "ara".to_string(), name: "Arabic".to_string(), stream_label: "Arabic".to_string(), url: "ara.vtt".to_string() },
+            SubtitleOption { code: "spa".to_string(), name: "Spanish".to_string(), stream_label: "Spanish".to_string(), url: "spa.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "rus".to_string(), name: "Russian".to_string(), stream_label: "Russian".to_string(), url: "rus.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "fre".to_string(), name: "French".to_string(), stream_label: "French".to_string(), url: "fre.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "eng".to_string(), name: "English".to_string(), stream_label: "English".to_string(), url: "eng.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "ind".to_string(), name: "Indonesian".to_string(), stream_label: "Indonesian".to_string(), url: "ind.srt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
+            SubtitleOption { code: "ara".to_string(), name: "Arabic".to_string(), stream_label: "Arabic".to_string(), url: "ara.vtt".to_string(), source: SubtitleSource::StreamNative, mirror_urls: Vec::new() },
         ];
 
         prioritize_subtitles(&mut subs);
@@ -1972,6 +4644,319 @@ mod tests {
         assert_eq!(
             ladder.audio_uri_for(step2, true).as_deref(),
             Some("https://cdn.example.com/v1/audio/eng/index.m3u8")
+        );
+    }
+
+    #[test]
+    fn test_decrypt_megaplay_enc_roundtrip() {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+
+        let payload = br#"{"file":"https://fetch.nexabloom.top/anime/abc/master.m3u8"}"#;
+        let mut buf = vec![0u8; payload.len() + 32];
+        buf[..payload.len()].copy_from_slice(payload);
+
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(b"i?LMTAx0Q6,:}50U");
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(b"W0;27ToaUpl_P%'c");
+
+        let ct = Aes256CbcEnc::new(&key.into(), &iv.into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, payload.len())
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode(ct)
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string();
+
+        assert_eq!(
+            decrypt_megaplay_enc(&b64).as_deref(),
+            Some("https://fetch.nexabloom.top/anime/abc/master.m3u8")
+        );
+    }
+
+    #[test]
+    fn test_parse_animegg_video_sources() {
+        let html = r#"videoSources = [{file: "/play/1/video.mp4?for=1", label: "360p"}, {file: "/play/2/video.mp4?for=2", label: "1080p"}];"#;
+        let quals = parse_animegg_video_sources(html);
+        assert_eq!(quals.len(), 2);
+        assert_eq!(quals[0].label, "1080p");
+        assert_eq!(quals[0].url, "https://www.animegg.org/play/2/video.mp4?for=2");
+        assert_eq!(quals[1].label, "360p");
+    }
+
+    #[test]
+    fn test_select_subtitle_index_with_english_fallback() {
+        let subs = vec![
+            SubtitleOption::none_option(),
+            SubtitleOption::default_english(),
+            SubtitleOption {
+                code: "ara".into(),
+                name: "Arabic".into(),
+                stream_label: "Arabic".into(),
+                url: "https://example.com/ar.vtt".into(),
+                source: SubtitleSource::StreamNative,
+                mirror_urls: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            SubtitleOption::select_index_with_english_fallback(&subs, "Arabic"),
+            (2, false)
+        );
+        // Preferred Spanish missing -> falls back to English at index 1 with fell_back=true
+        assert_eq!(
+            SubtitleOption::select_index_with_english_fallback(&subs, "Spanish"),
+            (1, true)
+        );
+        assert_eq!(
+            SubtitleOption::select_index_with_english_fallback(&subs, "none"),
+            (0, false)
+        );
+    }
+
+    #[test]
+    fn test_megaplay_demuxed_audio_urls_ordered_by_mode() {
+        let manifest = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="en",URI="audio/en/index.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Japanese",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ja",URI="audio/ja/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,AUDIO="aac"
+index-f1.m3u8
+"#;
+        let sub_q = parse_m3u8_qualities_for_mode("https://fetch.nexabloom.top/a/master.m3u8", manifest, false);
+        assert!(sub_q[0].has_demuxed_audio);
+        assert_eq!(
+            sub_q[0].audio_urls,
+            vec![
+                "https://fetch.nexabloom.top/a/audio/ja/index.m3u8",
+                "https://fetch.nexabloom.top/a/audio/en/index.m3u8",
+            ]
+        );
+
+        let dub_q = parse_m3u8_qualities_for_mode("https://fetch.nexabloom.top/a/master.m3u8", manifest, true);
+        assert_eq!(
+            dub_q[0].audio_urls,
+            vec![
+                "https://fetch.nexabloom.top/a/audio/en/index.m3u8",
+                "https://fetch.nexabloom.top/a/audio/ja/index.m3u8",
+            ]
+        );
+
+        // Muxed Zoko manifest -> has_demuxed_audio == false and empty audio_urls
+        let zoko_m3u8 = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5300000,RESOLUTION=1920x1080\n1080/index.m3u8\n";
+        let zoko_q = parse_m3u8_qualities_for_mode("https://hls.dramahot.top/p/master.m3u8", zoko_m3u8, false);
+        assert!(!zoko_q[0].has_demuxed_audio);
+        assert!(zoko_q[0].audio_urls.is_empty());
+    }
+
+    #[test]
+    fn test_score_candidate_title_rejects_ova_spinoff_and_matches_romaji_synonym() {
+        let identity = AnimeSearchIdentity {
+            anilist_id: 20605,
+            mal_id: Some(22319),
+            title_english: Some("Tokyo Ghoul".to_string()),
+            title_romaji: "Tokyo Ghoul".to_string(),
+            title_native: None,
+            synonyms: vec!["Tokyo Kushu".to_string()],
+            season_year: Some(2014),
+            expected_episodes: Some(12),
+            format: Some("TV".to_string()),
+        };
+
+        let s_main_romaji = score_candidate_title("/series/tokyo-kushu", &identity);
+        let s_ova_jack = score_candidate_title("/series/tokyo-ghoul-jack", &identity);
+        let s_sequel = score_candidate_title("/series/tokyo-ghoul-2nd-season", &identity);
+        assert!(s_main_romaji > 50);
+        assert!(s_ova_jack < 0, "Expected OVA slug negative score, got {s_ova_jack}");
+        assert!(s_sequel < 0, "Expected sequel slug negative score, got {s_sequel}");
+    }
+
+    #[test]
+    fn test_parse_animeheaven_html_extractors() {
+        let search_html = r#"<div class='p1'><a href='anime.php?igr7m'><img src='img.jpg' alt='Tokyo Ghoul'></a>"#;
+        let cands = parse_animeheaven_search_candidates(search_html);
+        assert_eq!(cands, vec![("anime.php?igr7m".to_string(), "Tokyo Ghoul".to_string())]);
+
+        let anime_html = r#"<a onclick='gatea( "da771e28ce0dd889bf882843a7cd07fe")' href='gate.php'><div class='trackep'><div class='watch2 bc'>1</div></div></a>"#;
+        assert_eq!(
+            parse_animeheaven_episode_gate_key(anime_html, 1).as_deref(),
+            Some("da771e28ce0dd889bf882843a7cd07fe")
+        );
+        assert_eq!(parse_animeheaven_episode_gate_key(anime_html, 2), None);
+
+        let gate_html = r#"<video><source src='https://ax.animeheaven.me/video.mp4?2c523c8cd9cc129bd13fc7407fa81220&eed805517af9a226eed805517af9a226'><source src='https://ct.animeheaven.me/video.mp4?abc&error'><source src='https://rk.animeheaven.me/video.mp4?abc&token=1'><source src='https://co.animeheaven.me/video.mp4?abc&token=2'></video>"#;
+        let videos = parse_animeheaven_gate_videos_for_key(gate_html, Some("abc"));
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0], "https://co.animeheaven.me/video.mp4?abc&token=2");
+        assert_eq!(videos[1], "https://rk.animeheaven.me/video.mp4?abc&token=1");
+    }
+
+    #[test]
+    fn test_animeheaven_utf8_boundary_safety() {
+        let padding = format!("{}{}", "x".repeat(200), "√".repeat(50));
+        let search_html = format!("<div class='p1'><a href='anime.php?igr7m'><img src='i.jpg' alt='Tokyo Ghoul'>{padding}</a>");
+        let cands = parse_animeheaven_search_candidates(&search_html);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].0, "anime.php?igr7m");
+
+        let padding_gate = "√".repeat(120);
+        let anime_html = format!("<a onclick='gatea(\"deadbeef\")' href='gate.php'><div class='watch2'>1</div>{padding_gate}</a>");
+        assert_eq!(parse_animeheaven_episode_gate_key(&anime_html, 1).as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn test_parse_9anime_tabs_and_vidmoly_m3u8() {
+        let iframe_b64 = base64::engine::general_purpose::STANDARD.encode(r#"<iframe src="https://vidmoly.biz/embed-giz7ij75xqy3.html"></iframe>"#);
+        let ep_html = format!(r#"<select><option value="{iframe_b64}">Omega</option></select>"#);
+        let tabs = parse_9anime_player_tabs(&ep_html);
+        assert_eq!(tabs, vec![("Omega".to_string(), "https://vidmoly.biz/embed-giz7ij75xqy3.html".to_string())]);
+
+        let vidmoly_html = r#"sources: [{file:"https://prx-1566-ant-r.vmpx.online/hls2/02/02585/giz7ij75xqy3_,n,l,.urlset/master.m3u8?t=abc"}]"#;
+        assert_eq!(
+            parse_vidmoly_master_m3u8(vidmoly_html).as_deref(),
+            Some("https://prx-1566-ant-r.vmpx.online/hls2/02/02585/giz7ij75xqy3_,n,l,.urlset/master.m3u8?t=abc")
+        );
+    }
+
+    #[test]
+    fn test_extract_best_anime_id_scored_prefers_exact_title() {
+        let html = r#"
+            <div class="film-name"><a href="/tokyo-ghoul-a-891">Tokyo Ghoul √A</a></div>
+            <div class="film-name"><a href="/tokyo-ghoul-890">Tokyo Ghoul</a></div>
+        "#;
+        let id = AnimeSearchIdentity::from_query(20605, Some(22319), "Tokyo Ghoul");
+        assert_eq!(extract_best_anime_id_scored(html, &id).as_deref(), Some("890"));
+    }
+
+    #[test]
+    fn test_sort_providers_prefers_clean_for_arabic() {
+        let mut provs = vec![
+            ProviderOption {
+                id: "vidmoly".into(),
+                name: "Vidmoly Direct".into(),
+                server_label: "Vidmoly".into(),
+                master_url: Some("https://cdn.example/v.m3u8".into()),
+                qualities: vec![],
+                subtitles: vec![],
+                supports_sub: true,
+                supports_dub: false,
+                is_verified: true,
+                verified_res: Some("900p".into()),
+                referer: None,
+                needs_hls_proxy: false,
+                embedded_sub: EmbeddedSubtitleKind::HardsubEn,
+            },
+            ProviderOption {
+                id: "zoko".into(),
+                name: "ZokoAnime".into(),
+                server_label: "ZokoAnime".into(),
+                master_url: Some("https://cdn.example/z.m3u8".into()),
+                qualities: vec![],
+                subtitles: vec![],
+                supports_sub: true,
+                supports_dub: false,
+                is_verified: true,
+                verified_res: Some("1080p".into()),
+                referer: None,
+                needs_hls_proxy: false,
+                embedded_sub: EmbeddedSubtitleKind::None,
+            },
+        ];
+        sort_providers_for_sub_lang(&mut provs, "ara");
+        assert_eq!(provs[0].id, "zoko");
+        assert_eq!(provs[1].id, "vidmoly");
+
+        sort_providers_for_sub_lang(&mut provs, "eng");
+        assert_eq!(provs[0].id, "vidmoly");
+    }
+
+    #[test]
+    fn test_verify_external_subtitle_blocks_slime_s02e13_for_sword_s02e01() {
+        let titles = vec![
+            "Reincarnated as a Sword Season 2".to_string(),
+            "Reincarnated as a Sword II".to_string(),
+            "tenken s2".to_string(),
+        ];
+
+        // Real-world contamination case: Slime S02E13 MUST be rejected even with matching abs_ep=13
+        assert!(!verify_external_subtitle_candidate(
+            Some("15483602"),
+            2,
+            1,
+            13,
+            &titles,
+            Some("9054364"), // Slime's parent IMDb
+            None,
+            Some("2"),
+            Some("13"),
+            Some("\"That Time I Got Reincarnated as a Slime\" The Visitor"),
+            "[Judas] Tensei Shitara Slime Datta Ken - S02E13.ass",
+        ));
+
+        // Even WITHOUT IMDb ID, Slime S02E13 MUST be rejected by distinctive title anchor lock!
+        assert!(!verify_external_subtitle_candidate(
+            None,
+            2,
+            1,
+            13,
+            &titles,
+            None,
+            None,
+            Some("2"),
+            Some("13"),
+            Some("\"That Time I Got Reincarnated as a Slime\" The Visitor"),
+            "[Judas] Tensei Shitara Slime Datta Ken - S02E13.ass",
+        ));
+
+        // Season 1 Ep 1 of Sword MUST be rejected when searching Season 2 Ep 1!
+        assert!(!verify_external_subtitle_candidate(
+            Some("15483602"),
+            2,
+            1,
+            13,
+            &titles,
+            Some("15483602"),
+            None,
+            Some("1"),
+            Some("1"),
+            Some("\"Reincarnated as a Sword\" Catgirl Meets Sword"),
+            "[HiDive] Reincarnated as a Sword S01E01.ass",
+        ));
+
+        // Real Sword S02E01 MUST be accepted!
+        assert!(verify_external_subtitle_candidate(
+            Some("15483602"),
+            2,
+            1,
+            13,
+            &titles,
+            Some("15483602"),
+            None,
+            Some("2"),
+            Some("1"),
+            Some("\"Reincarnated as a Sword\" Sora ni Ukanderu no wa Shima Deshita"),
+            "Reincarnated as a Sword - S02E01.en.srt",
+        ));
+    }
+
+    #[test]
+    fn test_provider_ranking_demotes_throttled_cdn_even_with_fast_html_probe() {
+        // Fast HTML scrape (300ms) on a severely throttled video CDN (69 KiB/s)
+        record_provider_probe_result("zoko", 300, true);
+        record_provider_cdn_speed("zoko", 69);
+
+        // Slower API handshake (6500ms) on a high-throughput video CDN (2400 KiB/s)
+        record_provider_probe_result("megaplay", 6500, true);
+        record_provider_cdn_speed("megaplay", 2400);
+
+        let megaplay_key = provider_speed_sort_key("megaplay_mal");
+        let zoko_key = provider_speed_sort_key("zoko");
+        assert!(
+            megaplay_key < zoko_key,
+            "Fast video CDN (MegaPlay) must rank ahead of throttled 69 KiB/s CDN (Zoko): {:?} vs {:?}",
+            megaplay_key,
+            zoko_key
         );
     }
 }

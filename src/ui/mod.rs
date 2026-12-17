@@ -1,7 +1,9 @@
 pub mod analytics;
+pub mod bidi;
 pub mod calendar;
 pub mod cast;
 pub mod components;
+pub mod context_menu;
 pub mod detail;
 pub mod download;
 pub mod help;
@@ -17,5 +19,6 @@ pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod tailored;
+pub mod terminal_video;
 pub mod theme;
 pub mod update_modal;

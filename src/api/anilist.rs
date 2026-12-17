@@ -22,6 +22,7 @@ const MEDIA_FIELDS: &str = r#"
     averageScore
     format
     genres
+    synonyms
     tags { name rank isMediaSpoiler }
     coverImage { large }
     countryOfOrigin
@@ -220,6 +221,8 @@ struct RawAnime {
     format:        Option<String>,
     genres:        Vec<String>,
     #[serde(default)]
+    synonyms:      Option<Vec<String>>,
+    #[serde(default)]
     tags:          Option<Vec<RawTag>>,
     cover_image:   Option<RawCoverImage>,
     next_airing_episode: Option<RawNextAiringEpisode>,
@@ -267,6 +270,7 @@ impl RawAnime {
             score:         self.average_score,
             format:        self.format,
             genres:        serde_json::to_string(&combined_genres).unwrap_or_else(|_| "[]".to_string()),
+            synonyms:      serde_json::to_string(&self.synonyms.unwrap_or_default()).unwrap_or_else(|_| "[]".to_string()),
             cover_url:     self.cover_image.and_then(|c| c.large),
             cover_blob:    None,
             has_dub:       0, // AniList doesn't expose dub info reliably
@@ -766,6 +770,60 @@ impl AniListClient {
         );
         let vars = serde_json::json!({ "search": query_str });
         self.fetch_page(&query, vars, now).await
+    }
+
+    /// Filter-aware AniList discovery search supporting optional query, format, airing status,
+    /// season, genre, and sort order (works even with an empty query for instant browse-by-filter).
+    pub async fn search_filtered(
+        &self,
+        query_str: &str,
+        format_gql: Option<&str>,
+        status_gql: Option<&str>,
+        season_gql: Option<&str>,
+        genre: Option<&str>,
+        sort_gql: &str,
+        now: i64,
+    ) -> Result<Vec<Anime>> {
+        let trimmed = query_str.trim();
+        let mut var_decls: Vec<&str> = Vec::new();
+        let mut args: Vec<String> = vec![
+            "type: ANIME".to_string(),
+            "isAdult: false".to_string(),
+            format!("sort: [{sort_gql}]"),
+        ];
+        let mut vars = serde_json::Map::new();
+
+        if !trimmed.is_empty() {
+            var_decls.push("$search: String");
+            args.push("search: $search".to_string());
+            vars.insert("search".to_string(), serde_json::Value::String(trimmed.to_string()));
+        }
+        if let Some(fmt) = format_gql {
+            args.push(format!("format: {fmt}"));
+        }
+        if let Some(st) = status_gql {
+            args.push(format!("status: {st}"));
+        }
+        if let Some(sn) = season_gql {
+            args.push(format!("season: {sn}"));
+        }
+        if let Some(g) = genre {
+            var_decls.push("$genre: String");
+            args.push("genre: $genre".to_string());
+            vars.insert("genre".to_string(), serde_json::Value::String(g.to_string()));
+        }
+
+        let header = if var_decls.is_empty() {
+            "query".to_string()
+        } else {
+            format!("query({})", var_decls.join(", "))
+        };
+        let query = format!(
+            "{header} {{ Page(page: 1, perPage: 32) {{ media({}) {{ {} }} }} }}",
+            args.join(", "),
+            MEDIA_FIELDS
+        );
+        self.fetch_page(&query, serde_json::Value::Object(vars), now).await
     }
 
     /// Helper to identify AniList standard genres
@@ -1374,6 +1432,7 @@ mod tests {
             average_score: Some(87),
             format:        Some("TV".to_string()),
             genres:        vec!["Action".to_string(), "Drama".to_string()],
+            synonyms:      None,
             tags:          None,
             cover_image:   Some(RawCoverImage {
                 large: Some("https://example.com/cover.jpg".to_string()),
@@ -1443,6 +1502,7 @@ mod tests {
             average_score: None,
             format:        None,
             genres:        vec![],
+            synonyms:      None,
             tags:          None,
             cover_image:   None,
             next_airing_episode: None,

@@ -303,7 +303,8 @@ impl WatchQueue {
     }
 
     /// Update live playback completion progress for the currently active episode.
-    /// Returns `true` the first time the episode crosses `QUEUE_COMPLETION_THRESHOLD` (90%).
+    /// Tracks the current live ratio so seeking backward clears `completion_reached` if the
+    /// user rewinds well before the ending. Returns `true` when crossing `QUEUE_COMPLETION_THRESHOLD`.
     pub fn record_active_progress(
         &mut self,
         anime_id: i64,
@@ -318,14 +319,10 @@ impl WatchQueue {
             return false;
         }
         let ratio = (pos / duration).clamp(0.0, 1.0);
-        if ratio > active.progress_ratio {
-            active.progress_ratio = ratio;
-        }
-        if !active.completion_reached && active.progress_ratio >= QUEUE_COMPLETION_THRESHOLD {
-            active.completion_reached = true;
-            return true;
-        }
-        false
+        let was_reached = active.completion_reached;
+        active.progress_ratio = ratio;
+        active.completion_reached = ratio >= QUEUE_COMPLETION_THRESHOLD;
+        !was_reached && active.completion_reached
     }
 
     /// Mark the currently active item as completed (e.g., on natural EOF).
@@ -857,48 +854,84 @@ pub async fn resolve_item_prefetch(
         (None, None) => None,
     };
 
-    let (selected_quality_label, stream_url) = if let Some(ref ladder) = stream_info.ladder {
-        if let Some(variant) = ladder.select_best_variant(capped_h, network_mode) {
-            (variant.label.clone(), Some(variant.url.clone()))
-        } else {
+    let (selected_quality_label, stream_url, chosen_audio_urls, chosen_demuxed) =
+        if let Some(prov) = stream_info.providers.first().filter(|p| !p.qualities.is_empty()) {
+            let chosen_q = if let Some(cap) = capped_h {
+                prov.qualities
+                    .iter()
+                    .find(|q| {
+                        crate::api::subtitles::parse_height_from_label(&q.label).is_some_and(|h| h <= cap)
+                    })
+                    .or_else(|| prov.qualities.last())
+            } else {
+                prov.qualities
+                    .iter()
+                    .find(|q| q.label.eq_ignore_ascii_case(&item.quality))
+                    .or_else(|| prov.qualities.first())
+            };
             (
-                item.quality.clone(),
+                chosen_q.map(|q| q.label.clone()).unwrap_or_else(|| item.quality.clone()),
+                chosen_q
+                    .map(|q| q.url.clone())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| prov.master_url.clone())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| stream_info.master_url.clone()),
+                chosen_q.map(|q| q.audio_urls.clone()).unwrap_or_default(),
+                chosen_q.is_some_and(|q| q.has_demuxed_audio),
+            )
+        } else if let Some(ref ladder) = stream_info.ladder {
+            if let Some(variant) = ladder.select_best_variant(capped_h, network_mode) {
+                let a = ladder
+                    .audio_uri_for(&variant, item.dub)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let has_d = !a.is_empty();
+                (variant.label.clone(), Some(variant.url.clone()), a, has_d)
+            } else {
+                let chosen_q = stream_info
+                    .qualities
+                    .iter()
+                    .find(|q| q.label.eq_ignore_ascii_case(&item.quality))
+                    .or_else(|| stream_info.qualities.first());
+                (
+                    chosen_q.map(|q| q.label.clone()).unwrap_or_else(|| item.quality.clone()),
+                    chosen_q
+                        .map(|q| q.url.clone())
+                        .filter(|u| !u.is_empty())
+                        .or_else(|| stream_info.master_url.clone())
+                        .filter(|u| !u.is_empty()),
+                    chosen_q.map(|q| q.audio_urls.clone()).unwrap_or_default(),
+                    chosen_q.is_some_and(|q| q.has_demuxed_audio),
+                )
+            }
+        } else {
+            let chosen_q = if let Some(cap) = capped_h {
+                stream_info
+                    .qualities
+                    .iter()
+                    .find(|q| {
+                        crate::api::subtitles::parse_height_from_label(&q.label).is_some_and(|h| h <= cap)
+                    })
+                    .or_else(|| stream_info.qualities.last())
+            } else {
                 stream_info
                     .qualities
                     .iter()
                     .find(|q| q.label.eq_ignore_ascii_case(&item.quality))
                     .or_else(|| stream_info.qualities.first())
+            };
+            (
+                chosen_q.map(|q| q.label.clone()).unwrap_or_else(|| item.quality.clone()),
+                chosen_q
                     .map(|q| q.url.clone())
                     .filter(|u| !u.is_empty())
                     .or_else(|| stream_info.master_url.clone())
                     .filter(|u| !u.is_empty()),
+                chosen_q.map(|q| q.audio_urls.clone()).unwrap_or_default(),
+                chosen_q.is_some_and(|q| q.has_demuxed_audio),
             )
-        }
-    } else {
-        let chosen_q = if let Some(cap) = capped_h {
-            stream_info
-                .qualities
-                .iter()
-                .find(|q| {
-                    crate::api::subtitles::parse_height_from_label(&q.label).is_some_and(|h| h <= cap)
-                })
-                .or_else(|| stream_info.qualities.last())
-        } else {
-            stream_info
-                .qualities
-                .iter()
-                .find(|q| q.label.eq_ignore_ascii_case(&item.quality))
-                .or_else(|| stream_info.qualities.first())
         };
-        (
-            chosen_q.map(|q| q.label.clone()).unwrap_or_else(|| item.quality.clone()),
-            chosen_q
-                .map(|q| q.url.clone())
-                .filter(|u| !u.is_empty())
-                .or_else(|| stream_info.master_url.clone())
-                .filter(|u| !u.is_empty()),
-        )
-    };
 
     // Do not cache empty fallback results as Ready; require an actual verified HTTP stream URL.
     let valid_url = match stream_url {
@@ -906,34 +939,41 @@ pub async fn resolve_item_prefetch(
         _ => return None,
     };
 
+    let first_embedded = stream_info
+        .providers
+        .first()
+        .map(|p| p.embedded_sub)
+        .unwrap_or_default();
     let pref_lower = item.sub_lang.trim().to_lowercase();
-    let subs_disabled = pref_lower == "none" || pref_lower == "off" || pref_lower == "no subtitles";
+    let subs_disabled = first_embedded.has_baked_english()
+        || pref_lower == "none"
+        || pref_lower == "off"
+        || pref_lower == "no subtitles";
     let (chosen_sub, sub_lang, mut sub_url) = if subs_disabled {
         (None, Some("none".to_string()), None)
     } else {
-        let chosen = stream_info
-            .subtitles
-            .iter()
-            .filter(|s| !s.is_none())
-            .find(|s| {
-                s.name.to_lowercase().contains(&pref_lower)
-                    || s.code.to_lowercase().starts_with(&pref_lower)
-                    || s.lang_keyword().eq_ignore_ascii_case(&item.sub_lang)
-            })
-            .or_else(|| stream_info.subtitles.iter().find(|s| !s.is_none()))
-            .or_else(|| stream_info.subtitles.first());
+        let mut subs_with_none = stream_info.subtitles.clone();
+        crate::api::subtitles::SubtitleOption::ensure_none_option_first(&mut subs_with_none);
+        let (idx, _) = crate::api::subtitles::SubtitleOption::select_index_with_english_fallback(
+            &subs_with_none,
+            &item.sub_lang,
+        );
+        let chosen = subs_with_none
+            .into_iter()
+            .nth(idx)
+            .filter(|s| !s.is_none());
 
         let lang = chosen
+            .as_ref()
             .map(|s| s.lang_keyword().to_string())
             .or_else(|| Some(item.sub_lang.clone()));
-        let url = chosen.map(|s| s.url.clone()).filter(|u| !u.is_empty());
+        let url = chosen.as_ref().map(|s| s.url.clone()).filter(|u| !u.is_empty());
         (chosen, lang, url)
     };
     let mut sub_synced = false;
 
     let needs_subsync = chosen_sub.is_some_and(|s| {
-        s.stream_label.contains("[Auto-Synced]")
-            && (s.url.starts_with("http://") || s.url.starts_with("https://"))
+        s.url.starts_with("http://") || s.url.starts_with("https://")
     });
 
     if needs_subsync {
@@ -992,12 +1032,25 @@ pub async fn resolve_item_prefetch(
         glsl_shaders,
         sub_style: Some(sub_style),
         loading_image: None,
+        loading_art_dir: None,
+        loading_variant_idx: 0,
         sub_delay_ms: 0,
         subtitles_disabled: subs_disabled,
         network_mode,
         force_ipv4,
         auto_fullscreen: false,
         auto_pip: false,
+        shader_mode: anime4k_mode,
+        performance_mode: crate::config::PerformanceMode::Balanced,
+        deband_mode: crate::config::DebandMode::Auto,
+        motion_mode: crate::config::MotionMode::Off,
+        hwdec_mode: crate::config::HwdecMode::AutoZeroCopy,
+        is_sprout: false,
+        video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
+        referer: stream_info.providers.first().and_then(|p| p.referer.clone()),
+        audio_urls: chosen_audio_urls,
+        has_demuxed_audio: chosen_demuxed,
+        embedded_sub: first_embedded,
     };
 
     Some(ResolvedPrefetch {
@@ -1005,7 +1058,11 @@ pub async fn resolve_item_prefetch(
         resolved_at,
         sub_synced,
         master_url: stream_info.master_url,
-        subtitles: stream_info.subtitles,
+        subtitles: if first_embedded.has_baked_english() {
+            Vec::new()
+        } else {
+            stream_info.subtitles
+        },
         audio_tracks: stream_info.audio_tracks,
         dub_available: stream_info.dub_available,
         ladder: stream_info.ladder,
@@ -1047,12 +1104,25 @@ mod tests {
                 glsl_shaders: None,
                 sub_style: None,
                 loading_image: None,
+                loading_art_dir: None,
+                loading_variant_idx: 0,
                 sub_delay_ms: 0,
                 subtitles_disabled: false,
                 network_mode: crate::config::NetworkMode::Normal,
                 force_ipv4: false,
                 auto_fullscreen: false,
                 auto_pip: false,
+                shader_mode: Anime4KMode::Off,
+                performance_mode: crate::config::PerformanceMode::Balanced,
+                deband_mode: crate::config::DebandMode::Auto,
+                motion_mode: crate::config::MotionMode::Off,
+                hwdec_mode: crate::config::HwdecMode::AutoZeroCopy,
+                is_sprout: false,
+                video_display_mode: crate::config::VideoDisplayMode::NativeWindow,
+                referer: None,
+                audio_urls: Vec::new(),
+                has_demuxed_audio: false,
+                embedded_sub: Default::default(),
             },
             resolved_at,
             sub_synced: false,
@@ -1254,6 +1324,12 @@ mod tests {
             completion_reached: false,
             progress_ratio: 0.0,
         });
+        assert!(q.record_active_progress(1, 1, 1290.0, 1420.0));
+        assert!(q.active_item.as_ref().unwrap().completion_reached);
+        // Seeking backward well before the ending clears completion_reached so early crashes don't auto-advance
+        assert!(!q.record_active_progress(1, 1, 500.0, 1420.0));
+        assert!(!q.active_item.as_ref().unwrap().completion_reached);
+        // Seeking back past 90% marks it completed again
         assert!(q.record_active_progress(1, 1, 1290.0, 1420.0));
         assert!(q.active_item.as_ref().unwrap().completion_reached);
         assert!(q.restore_unfinished_active_to_front().is_none());
